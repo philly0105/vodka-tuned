@@ -17861,3 +17861,144 @@ mod mips_retire_batch_tests {
         assert_eq!(empty_bytes, 0);
     }
 }
+
+#[cfg(test)]
+mod list_budget_tests {
+    use super::*;
+
+    #[test]
+    fn a_stock_hands_out_what_it_holds_then_says_dry_once() {
+        let stock = Stock::<u32>::new();
+        assert_eq!(stock.take(), None);
+        stock.push(1);
+        stock.push(2);
+        stock.push(3);
+        assert_eq!(stock.take(), Some(3));
+        stock.made_inline();
+        assert_eq!(stock.len(), 2);
+        // The empty take counted as the fewest, then begun again.
+        assert_eq!(stock.summary(), "taken 1 inline 1 in stock 2 lowest 0");
+        assert_eq!(stock.summary(), "taken 1 inline 1 in stock 2 lowest 2");
+        assert_eq!(stock.take(), Some(2));
+        assert_eq!(stock.summary(), "taken 2 inline 1 in stock 1 lowest 1");
+        assert!(stock.quiet_ms() < BUDGETS_QUIET_MS);
+        assert!(!stock.dry_said.load(Ordering::Relaxed), "never full: nothing to say");
+        stock.filled.store(true, Ordering::Relaxed);
+        assert_eq!(stock.take(), Some(1));
+        assert_eq!(stock.take(), None);
+        assert!(stock.dry_said.load(Ordering::Relaxed));
+        assert_eq!(stock.take(), None);
+        assert_eq!(stock.taken.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn the_stock_is_made_up_only_below_keep_and_only_while_quiet() {
+        let quiet = BUDGETS_QUIET_MS;
+        assert_eq!(refill_next(BUDGETS_FIRST, false, quiet), Refill::Idle);
+        assert_eq!(refill_next(BUDGETS_KEEP, false, quiet), Refill::Idle);
+        assert_eq!(refill_next(BUDGETS_KEEP - 1, false, quiet), Refill::Make);
+        assert_eq!(refill_next(BUDGETS_KEEP - 1, false, 300), Refill::Hold(quiet - 300));
+        // Once begun, up to the first count.
+        assert_eq!(refill_next(BUDGETS_KEEP, true, quiet), Refill::Make);
+        assert_eq!(refill_next(BUDGETS_FIRST - 1, true, 0), Refill::Hold(quiet));
+        assert_eq!(refill_next(BUDGETS_FIRST, true, quiet), Refill::Idle);
+    }
+
+    fn list() -> (&'static Host, HostList) {
+        let host = host().expect("LARP D3D12 host");
+        (host, host.new_list().unwrap())
+    }
+
+    fn host_steps(list: &HostList) -> usize {
+        list.deferred().copies.iter().filter(|s| matches!(s, Step::Host(_))).count()
+    }
+
+    fn counts(stock: &Stock<BudgetSpare>) -> (u64, u64) {
+        (stock.taken.load(Ordering::Relaxed), stock.inline.load(Ordering::Relaxed))
+    }
+
+    fn done(list: HostList) {
+        list.close();
+        list.release();
+    }
+
+    fn va(buffer: &ID3D12Resource) -> u64 {
+        // SAFETY: a live buffer.
+        unsafe { buffer.GetGPUVirtualAddress() }
+    }
+
+    #[test]
+    #[ignore = "requires D3D12; real committed buffers"]
+    fn a_list_takes_its_budget_from_the_stock() {
+        let (host, list) = list();
+        let stock = Stock::new();
+        let spare = make_spare(host).unwrap();
+        let card = spare.card.clone().expect("the card's copy");
+        stock.push(spare);
+        assert_eq!(list.budget_from(&stock), Some(va(&card)));
+        assert_eq!(stock.len(), 0);
+        assert_eq!(counts(&stock), (1, 0));
+        done(list);
+    }
+
+    #[test]
+    #[ignore = "requires D3D12; real committed buffers"]
+    fn with_the_stock_empty_a_list_makes_its_own() {
+        let (_, list) = list();
+        let stock = Stock::new();
+        assert!(list.budget_from(&stock).is_some());
+        assert!(matches!(list.card_budget.get(), Some(Some(_))));
+        assert_eq!(counts(&stock), (0, 1));
+        done(list);
+    }
+
+    #[test]
+    #[ignore = "requires D3D12; real committed buffers"]
+    fn a_budget_is_zeroed_once_a_recording_and_kept_across_resets() {
+        let (_, list) = list();
+        let stock = Stock::new();
+        let first = list.budget_from(&stock);
+        assert!(first.is_some());
+        assert_eq!(list.budget_from(&stock), first);
+        assert_eq!(host_steps(&list), 1);
+        list.close();
+        list.release();
+        list.open();
+        assert_eq!(host_steps(&list), 0);
+        assert_eq!(list.budget_from(&stock), first);
+        assert_eq!(host_steps(&list), 1);
+        assert_eq!(counts(&stock), (0, 1));
+        done(list);
+    }
+
+    #[test]
+    #[ignore = "requires D3D12; real committed buffers"]
+    fn a_list_with_its_budget_takes_no_spare() {
+        let (host, list) = list();
+        let stock = Stock::new();
+        let first = list.budget_from(&stock);
+        stock.push(make_spare(host).unwrap());
+        assert_eq!(list.budget_from(&stock), first);
+        assert_eq!(stock.len(), 1);
+        assert_eq!(counts(&stock), (0, 1));
+        done(list);
+    }
+
+    #[test]
+    #[ignore = "requires D3D12; real committed buffers"]
+    fn a_spare_with_no_card_copy_leaves_the_list_to_make_one() {
+        let (host, list) = list();
+        let stock = Stock::new();
+        let BudgetSpare { shared, .. } = make_spare(host).unwrap();
+        let mapped = va(&shared.0);
+        stock.push(BudgetSpare { shared, card: None });
+        let got = list.budget_from(&stock).unwrap();
+        let Some(Some(card)) = list.card_budget.get() else {
+            panic!("no card copy made");
+        };
+        assert_eq!(got, va(card));
+        assert_ne!(got, mapped);
+        assert_eq!(counts(&stock), (1, 0));
+        done(list);
+    }
+}
