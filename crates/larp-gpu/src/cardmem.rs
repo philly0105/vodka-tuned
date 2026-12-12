@@ -447,6 +447,18 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    // Buffer objects' copies: placed in heaps of their own kind
+    // (`crate::heaps`) or committed, and what those heaps hold and leave free.
+    let slabs = {
+        let [placed, committed] = crate::shadow::uploaded_placed();
+        let (n, held, unused) = crate::heaps::kind_bytes(crate::heaps::Kind::Copies);
+        format!(
+            "{}, uploaded {placed} placed {committed} committed {n} heaps {} MiB held {} MiB free",
+            crate::ownedslab::summary(),
+            held >> 20,
+            unused >> 20
+        )
+    };
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
@@ -467,8 +479,9 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         // (Each host pipeline's code lies in the card's memory in no pool:
         // what the driver holds grows with them.)
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
-        // Host copies placed in heaps of their own class (`crate::ownedslab`).
-        slabs = %crate::ownedslab::summary(),
+        // Host copies placed in heaps of their own class (`crate::ownedslab`),
+        // then buffer objects' copies.
+        slabs = %slabs,
         "card memory summary"
     );
 }

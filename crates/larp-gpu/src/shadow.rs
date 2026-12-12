@@ -167,6 +167,11 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Of an uploaded copy: `buffer` is a piece of a heap of ours
+    /// (`Host::object_buffer`), which holds what the buffer before it held,
+    /// so its first send zeroes what the title's bytes do not cover
+    /// ([`OwnedSend::zeros`]), queued before the copy can be found.
+    unzeroed: bool,
     pub(crate) place: crate::cardmem::placeline::Mark,
 }
 
@@ -1904,6 +1909,15 @@ pub(crate) fn taken_copies() -> [u64; 2] {
 /// [`OWNED_LIVE`].
 static UPLOADED_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Copies of buffer objects made since the start, other than `LARP_OBJECT_DIRECT`'s:
+/// placed in a heap of ours (`Host::object_buffer`), and committed on their own.
+static UPLOADED_PLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// For the card's memory summary (`crate::cardmem`): [`UPLOADED_PLACED`].
+pub(crate) fn uploaded_placed() -> [u64; 2] {
+    std::array::from_fn(|i| UPLOADED_PLACED[i].load(Ordering::Relaxed))
+}
+
 /// For the buffer objects' lines: [`UPLOADED_LIVE`].
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn uploaded_copies() -> [u64; 2] {
@@ -2352,6 +2366,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            unzeroed: false,
             place: crate::cardmem::placeline::Mark::new(),
         }
     }
@@ -2606,7 +2621,8 @@ impl Shadow {
 
     /// The copy of the buffer object `object` (`crate::bufobj`): as
     /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
-    /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
+    /// object's size on 64 KiB that no CPU maps, whose bytes at its first
+    /// read are a committed buffer's (the title's, then zeros); counted
     /// apart from the copies of memory the GPU owns.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
@@ -2619,20 +2635,24 @@ impl Shadow {
         } else {
             None
         };
-        // First use can bring in thousands of small objects in one pass.
-        // Place unmapped copies in fresh, zeroed ranges, keeping the same
-        // COMMON state and UAV flags as the committed fallback.
-        let (buffer, object_direct, slab) = match direct {
-            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
+        // First use can bring in thousands of small objects in one pass: a
+        // committed buffer each is a call into the kernel. One of 1 MiB or
+        // less is a piece of a heap of ours (`crate::heaps`, given back when
+        // the host destroys it), in the same COMMON state with the same UAV
+        // flags; it is not zeroed, so its first send copies zeros over what
+        // the title's bytes do not cover, from a buffer of zeros made before
+        // any lock is taken.
+        let (buffer, object_direct, unzeroed) = match direct {
+            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), false),
             None => {
                 let host = host()?;
-                let placed = crate::ownedslab::place_uploaded(size).and_then(|(heap, offset, place)| {
-                    let buffer = host.uav_buffer_from(&heap, offset, size)?;
-                    crate::poolheap::hold(&buffer, &heap).then_some((buffer, place))
-                });
+                let placed = (size != 0 && size <= crate::heaps::COPIES_MOST && host.object_zeros().is_some())
+                    .then(|| host.object_buffer(size))
+                    .flatten();
+                UPLOADED_PLACED[usize::from(placed.is_none())].fetch_add(1, Ordering::Relaxed);
                 match placed {
-                    Some((buffer, place)) => (buffer, None, Some(place)),
-                    None => (host.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
+                    Some(buffer) => (buffer, None, true),
+                    None => (host.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, false),
                 }
             }
         };
@@ -2644,7 +2664,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.uploaded = Some(object);
         shadow.object_direct = object_direct;
-        shadow.slab = slab;
+        shadow.unzeroed = unzeroed;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -4426,6 +4446,11 @@ pub(crate) struct OwnedSend {
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
     pub(crate) len: u64,
+    /// Bytes of zeros the caller copies to `copy` from `len` on, after the
+    /// title's, in the same send (`Host::object_zeros`): the rest of an
+    /// unzeroed copy's buffer ([`Shadow::unzeroed`]) at its first send,
+    /// [`tail_zeros`]; 0 for every other.
+    pub(crate) zeros: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
     arena: Option<usize>,
@@ -4617,8 +4642,42 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    // An unzeroed copy's first send: zeros over the rest of its buffer.
+    let zeros = match why {
+        Upload::First if shadow.unzeroed => tail_zeros(len, shadow.host_shape().0),
+        _ => 0,
+    };
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, zeros, arena });
     objdirect::queued(shadow);
+    OWNED_WAITING.store(true, Ordering::Release);
+}
+
+/// The bytes of zeros an unzeroed copy's first send copies after the
+/// title's `len` bytes, its buffer being `width` bytes: all the rest. All
+/// of it for a send with none of the title's ([`zeros_only`]).
+fn tail_zeros(len: u64, width: u64) -> u64 {
+    width.saturating_sub(len)
+}
+
+/// [`lookup`]'s store of an unzeroed copy ([`Shadow::unzeroed`]) whose first
+/// upload found no upload memory: a send of zeros over its whole buffer,
+/// queued under the table's write lock before it is let go (the order
+/// [`first_sends`] takes the two locks in), so that no thread can find the
+/// copy and submit a list reading it ahead of the zeros. A later upload of
+/// it queues behind this one, and its bytes win. Nothing else is done under
+/// [`OWNED_SENDS`]: the buffer of zeros was made before the copy was.
+fn zeros_only(copy: &Arc<Shadow>) {
+    let Some(zeros) = host().and_then(|h| h.object_zeros()) else { return };
+    let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    sends.sends.push(OwnedSend {
+        copy: copy.clone(),
+        upload: zeros.clone(),
+        offset: 0,
+        len: 0,
+        zeros: tail_zeros(0, copy.host_shape().0),
+        // Retired by the caller as a buffer of its own: a reference only.
+        arena: None,
+    });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -5350,6 +5409,11 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 crate::descriptor::stage::changed(key.0, entry.end);
             }
             entry.shadow = Some(copy.clone());
+            // No upload memory for an unzeroed copy's first upload: its zeros
+            // are queued before another thread can find it ([`zeros_only`]).
+            if first && sends.is_none() && copy.unzeroed {
+                zeros_only(&copy);
+            }
             drop(map);
             match sends {
                 Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
@@ -6274,6 +6338,29 @@ mod snapshot_pool_tests {
         assert_eq!(POOL.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
         drop(reused);
         let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+}
+
+#[cfg(test)]
+mod unzeroed_tests {
+    use super::tail_zeros;
+
+    /// An unzeroed copy's buffer is its object's bytes on 64 KiB: its first
+    /// send writes the title's bytes and zeros over all the rest.
+    #[test]
+    fn first_sends_cover_the_whole_buffer() {
+        const LINE: u64 = 1 << 16;
+        for len in [1, 255, 256, LINE - 1, LINE, LINE + 1, 3 * LINE + 17, (1 << 20) - 1, 1 << 20] {
+            let width = len.next_multiple_of(LINE);
+            let zeros = tail_zeros(len, width);
+            assert_eq!(len + zeros, width, "len {len}");
+        }
+        // On 64 KiB already: the title's bytes cover it.
+        assert_eq!(tail_zeros(4 * LINE, 4 * LINE), 0);
+        // No upload memory: zeros over all of it.
+        assert_eq!(tail_zeros(0, LINE), LINE);
+        assert_eq!(tail_zeros(0, 1 << 20), 1 << 20);
+        assert!(tail_zeros(0, crate::heaps::COPIES_MOST) <= crate::heaps::COPIES_MOST);
     }
 }
 

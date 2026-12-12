@@ -171,4 +171,46 @@ mod tests {
         });
         assert_eq!(sent, [(12, 24, 48, 2), (14, 26, 56, 4)]);
     }
+
+    /// Unzeroed buffer objects' copies (`crate::shadow`'s `OwnedSend::zeros`):
+    /// each send's title bytes then zeros over the rest of the same buffer, a
+    /// send with no title bytes (no upload memory) and a later close's upload
+    /// over it. Every byte ends as the uploads applied in order leave it, and
+    /// no copy of no bytes is emitted.
+    #[test]
+    fn title_bytes_then_zeros_land_in_order() {
+        const WIDTH: u64 = 16;
+        const STAGING: usize = 100;
+        const ZEROS: usize = 200;
+        // (destination, source, at, source offset, len)
+        let uploads = [
+            (0, STAGING, 0, 0, 5),
+            (0, ZEROS, 5, 0, WIDTH - 5),
+            (1, STAGING, 0, 5, 0),
+            (1, ZEROS, 0, 0, WIDTH),
+            (2, STAGING, 0, 5, WIDTH),
+            (1, STAGING, 0, 21, 7),
+        ];
+        let info = |index: usize| {
+            let (to, from, at, offset, len) = uploads[index];
+            Upload { to, from, at, offset, len, class: 1 }
+        };
+        let mut expected = [[None; WIDTH as usize]; 3];
+        for &(to, from, at, offset, len) in &uploads {
+            for i in 0..len {
+                expected[to][(at + i) as usize] = Some((from, offset + i));
+            }
+        }
+        let plan = prepare(uploads.len(), info);
+        let mut actual = [[None; WIDTH as usize]; 3];
+        plan.emit(info, |index, at, offset, len| {
+            assert_ne!(len, 0);
+            let (to, from, ..) = uploads[index];
+            for i in 0..len {
+                actual[to][(at + i) as usize] = Some((from, offset + i));
+            }
+        });
+        assert_eq!(actual, expected);
+        assert!(actual.iter().flatten().all(Option::is_some));
+    }
 }

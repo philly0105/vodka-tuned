@@ -22,7 +22,10 @@
 //! (zeroed by their maker), and a list's indirect arguments. Host copies of
 //! title memory, which are read where nothing was written, stay committed
 //! (the fed graphics heap's is placed over a heap of its own, new and
-//! zeroed: `Host::uav_buffer_in_heap`).
+//! zeroed: `Host::uav_buffer_in_heap`). The one exception is a buffer
+//! object's copy of 1 MiB or less ([`Kind::Copies`]): its first send on the
+//! copy queue writes the title's bytes and copies zeros over the rest, ahead
+//! of any list that reads it (`crate::shadow`'s `OwnedSend::zeros`).
 //!
 //! A piece may also be taken with no buffer in it ([`Tiles`]): the memory
 //! that tiles of a reserved buffer are mapped to, ray tracing's structure
@@ -78,6 +81,20 @@ const SPARE_IDLE_MS: u64 = 5_000;
 /// free, about 90 MB back to the texture streamer, fps unchanged (#5692).
 const FIXED_TILE_HEAP: u64 = 4 << 20;
 
+/// A heap's size for [`Kind::Copies`], and the largest copy cut from one
+/// ([`most_of`]). Buffer objects' copies live as long as the title keeps the
+/// object, seconds to the whole session, and come by the thousand at a
+/// world's entry: among the frame's buffers in the card's [`HEAP`]s they
+/// would keep those from emptying, as the fixed chunks did (#5692). A piece
+/// must fit its heap, several times over.
+const COPIES_HEAP: u64 = 16 << 20;
+pub(crate) const COPIES_MOST: u64 = 1 << 20;
+
+// `take` cuts `len` from a new heap of `heap_size_of` bytes: no piece may be
+// larger than its kind's heap (the card's heaps are checked in the tests,
+// their size being the run's).
+const _: () = assert!(COPIES_MOST * 16 <= COPIES_HEAP && COPIES_HEAP % STEP == 0);
+
 /// Where a buffer's memory is and how it is reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -96,10 +113,14 @@ pub(crate) enum Kind {
     /// of [`FIXED_TILE_HEAP`] apart from the buffers a frame makes (LarpCity
     /// #5692). Chosen by [`tiles`] only; callers ask for [`Kind::Card`].
     CardTilesFixed = 4,
+    /// The card's memory for buffer objects' copies (`crate::shadow`'s
+    /// uploaded copies), in heaps of [`COPIES_HEAP`] apart from the buffers
+    /// a frame makes. Asked for by `Host::object_buffer` only.
+    Copies = 5,
 }
 
 /// How many [`Kind`]s there are.
-const KINDS: usize = 5;
+const KINDS: usize = 6;
 
 /// A heap's size on a card with under [`SMALL_CARD`] of its own memory. A
 /// heap goes back only when every piece of it is free, and the buffers a
@@ -129,11 +150,24 @@ fn heap_size() -> u64 {
 }
 
 /// The size of a new heap of `kind`: [`FIXED_TILE_HEAP`] for tiles that
-/// never move, else [`heap_size`] (smaller on a card under [`SMALL_CARD`]).
+/// never move, [`COPIES_HEAP`] for buffer objects' copies, else
+/// [`heap_size`] (smaller on a card under [`SMALL_CARD`]).
 fn heap_size_of(kind: Kind) -> u64 {
     match kind {
         Kind::CardTilesFixed => FIXED_TILE_HEAP,
+        Kind::Copies => COPIES_HEAP,
         _ => heap_size(),
+    }
+}
+
+/// The largest piece cut from a heap of `kind`; larger buffers are
+/// committed, as before. Never more than [`heap_size_of`] the kind: `take`
+/// cuts the piece from a new heap of that size.
+fn most_of(kind: Kind) -> u64 {
+    match kind {
+        Kind::CardTilesFixed => FIXED_TILE_HEAP,
+        Kind::Copies => COPIES_MOST,
+        _ => MOST,
     }
 }
 
@@ -145,7 +179,7 @@ impl Kind {
 
     /// Whether its heaps are in the card's own memory.
     fn on_card(self) -> bool {
-        matches!(self, Kind::Card | Kind::CardTilesFixed)
+        matches!(self, Kind::Card | Kind::CardTilesFixed | Kind::Copies)
     }
 }
 
@@ -178,6 +212,7 @@ struct Pool {
 unsafe impl Send for Pool {}
 
 static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([
+    Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
@@ -240,7 +275,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
-            Kind::Card | Kind::CardTilesFixed => {
+            Kind::Card | Kind::CardTilesFixed | Kind::Copies => {
                 D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
             }
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -320,6 +355,10 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
         if !h.empty() {
             return;
         }
+        // Only the card's frame heaps are aged for the trim under pressure
+        // (`trim_idle_card_spare`): the other kinds, buffer objects' copies
+        // among them, keep their one empty spare (16 MiB for those) for the
+        // whole run.
         if kind == Kind::Card {
             h.empty_since = Some(crate::host::now_ms());
         }
@@ -380,7 +419,7 @@ mod tests {
         assert!(Kind::CardTilesFixed.on_card() && Kind::Card.on_card());
         assert!(!Kind::Upload.on_card() && !Kind::ReadBack.on_card() && !Kind::Shared.on_card());
         assert!(matches!(Kind::CardTilesFixed.place(), crate::hostmem::Place::Card));
-        assert_eq!(Kind::CardTilesFixed as usize, KINDS - 1);
+        assert_eq!(Kind::CardTilesFixed as usize, 4);
         assert_eq!(heap_size_of(Kind::CardTilesFixed), FIXED_TILE_HEAP);
         assert_eq!(heap_size_of(Kind::Card), heap_size());
         // (LarpCity PR #5691: HEAP on a large card, SMALL_CARD_HEAP under 10 GiB.)
@@ -406,6 +445,33 @@ mod tests {
         assert_eq!(heap_size_for(0), HEAP);
         assert!(SMALL_CARD_HEAP >= 2 * MOST);
         assert_eq!(SMALL_CARD_HEAP % STEP, 0);
+    }
+
+    #[test]
+    fn buffer_objects_copies_have_card_heaps_of_their_own() {
+        assert!(Kind::Copies.on_card());
+        assert!(matches!(Kind::Copies.place(), crate::hostmem::Place::Card));
+        assert_eq!(Kind::Copies as usize, KINDS - 1);
+        assert_eq!(pools().len(), KINDS);
+        assert_eq!(heap_size_of(Kind::Copies), COPIES_HEAP);
+        assert_eq!(most_of(Kind::Copies), COPIES_MOST);
+        assert!(most_of(Kind::Copies) * 16 <= heap_size_of(Kind::Copies));
+        // Not a chunk of ray tracing's: left as asked.
+        assert_eq!(fixed_kind(Kind::Copies, crate::hostmem::Pool::RayTracing, 1 << 20), Kind::Copies);
+        assert_eq!(fixed_kind(Kind::Copies, crate::hostmem::Pool::Copies, 64 << 10), Kind::Copies);
+    }
+
+    /// `take` cuts the piece from a new heap of the kind's size (`size - len`).
+    #[test]
+    fn no_piece_is_larger_than_its_kinds_heap() {
+        let kinds = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTilesFixed, Kind::Copies];
+        assert_eq!(kinds.len(), KINDS);
+        for kind in kinds {
+            assert!(most_of(kind) <= heap_size_of(kind), "kind {}", kind as usize);
+            assert_eq!(most_of(kind) % STEP, 0);
+        }
+        // Whatever the card: the smaller card heap holds the largest buffer too.
+        assert!(MOST <= SMALL_CARD_HEAP && MOST <= HEAP);
     }
 }
 
@@ -485,7 +551,7 @@ pub(crate) fn buffer(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST {
+    if len > most_of(kind) {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -592,6 +658,9 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
         return None;
     }
     let kind = fixed_kind(kind, pool, len);
+    if len > most_of(kind) {
+        return None;
+    }
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
@@ -621,4 +690,15 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+/// For the card's memory summary (`crate::cardmem`): the heaps of `kind`
+/// held, their bytes and the bytes free in them.
+pub(crate) fn kind_bytes(kind: Kind) -> (u64, u64, u64) {
+    let pools = pools();
+    pools[kind as usize]
+        .heaps
+        .iter()
+        .flatten()
+        .fold((0, 0, 0), |(n, size, free), h| (n + 1, size + h.size, free + h.free_bytes))
 }

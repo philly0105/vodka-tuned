@@ -1,6 +1,7 @@
-//! Host copies of GPU-owned memory outside the alias pool, and uploaded
-//! buffer objects. The two use separate heaps and growth limits so a long-lived
-//! object cannot pin the space used by short-lived frame buffers.
+//! Host copies of memory the GPU owns outside the title's alias pool
+//! (`crate::shadow`'s owned copies), placed in heaps shared by many. (Buffer
+//! objects' copies are pieces of heaps of `crate::heaps`, reused once the
+//! host destroys them: their first send writes every byte.)
 //!
 //! Each such copy was a committed buffer of its own. Making one is a call
 //! into the kernel, 1 to 3 ms on an RTX 5060, on the title's render thread
@@ -72,25 +73,21 @@ impl Counts {
 }
 
 static OWNED: Counts = Counts::new("owned");
-static UPLOADED: Counts = Counts::new("uploaded");
 
-/// For the card's memory summary (`crate::cardmem`): per class, copies
-/// placed, MiB of copies alive and of heaps kept, refusals by the bound and
-/// heaps the host would not make.
+/// For the card's memory summary (`crate::cardmem`): copies placed, MiB of
+/// copies alive and of heaps kept, refusals by the bound and heaps the host
+/// would not make.
 pub(crate) fn summary() -> String {
-    [&OWNED, &UPLOADED]
-        .map(|c| {
-            format!(
-                "{} {} placed {} MiB live {} MiB kept {} refused {} failed",
-                c.name,
-                c.placed.load(Relaxed),
-                c.live.load(Relaxed) >> 20,
-                c.kept.load(Relaxed) >> 20,
-                c.refused.load(Relaxed),
-                c.failed.load(Relaxed)
-            )
-        })
-        .join(", ")
+    let c = &OWNED;
+    format!(
+        "{} {} placed {} MiB live {} MiB kept {} refused {} failed",
+        c.name,
+        c.placed.load(Relaxed),
+        c.live.load(Relaxed) >> 20,
+        c.kept.load(Relaxed) >> 20,
+        c.refused.load(Relaxed),
+        c.failed.load(Relaxed)
+    )
 }
 
 /// A heap's share of `Counts::kept`, given back when the last copy in it
@@ -223,18 +220,6 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .place(size, || make(&OWNED, "host copies of memory the GPU owns"))
-}
-
-/// Fresh space for an uploaded buffer object, with its own retention budget.
-pub(crate) fn place_uploaded(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    static OBJECTS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
-        counts: &UPLOADED,
-        now: None,
-    });
-    OBJECTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .place(size, || make(&UPLOADED, "uploaded buffer objects"))
 }
 
 fn make(counts: &Counts, name: &'static str) -> Option<ID3D12Heap> {

@@ -7244,17 +7244,36 @@ impl Host {
         // so it never writes into unmapped or still-in-flight aliased tiles.
         crate::poolheap::send(self);
         if !up.is_empty() {
-            let copies: Vec<_> = up
-                .iter()
-                .map(|send| CopyUp {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+            let mut copies = Vec::with_capacity(up.len());
+            for send in &up {
+                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                copies.push(CopyUp {
+                    class,
                     to: &send.copy.buffer,
                     from: &send.upload,
                     offset: send.offset,
                     at: 0,
                     len: send.len,
-                })
-                .collect();
+                });
+                // A copy in a piece of a heap of ours: zeros over what the
+                // title's bytes do not cover, in the same send and after them,
+                // so that its bytes at the first read are a committed one's.
+                // Never past the zero buffer's end (a copy is at most its size).
+                if send.zeros != 0 {
+                    let zeros = self.object_zeros();
+                    debug_assert!(zeros.is_some() && send.zeros <= crate::heaps::COPIES_MOST);
+                    if let Some(zeros) = zeros {
+                        copies.push(CopyUp {
+                            class,
+                            to: &send.copy.buffer,
+                            from: zeros,
+                            offset: 0,
+                            at: send.len,
+                            len: send.zeros.min(crate::heaps::COPIES_MOST),
+                        });
+                    }
+                }
+            }
             self.copies_behind_tiles();
             self.copy_send(number, &copies);
             // Until this submission has finished (it is counted started),
@@ -7296,6 +7315,8 @@ impl Host {
                 }]);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
+                    // (A taken buffer's copy is committed: no zeros to send.)
+                    debug_assert_eq!(send.zeros, 0);
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
                 if !ahead {
@@ -15536,6 +15557,50 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// A buffer as [`Host::uav_buffer`]'s for a buffer object's copy
+    /// (`crate::shadow`'s uploaded copies) of `size` bytes, at most
+    /// [`crate::heaps::COPIES_MOST`]: a piece of a heap of ours
+    /// ([`crate::heaps::Kind::Copies`]), not zeroed. Its piece is taken again
+    /// only once the host has destroyed it, which the layer lets happen only
+    /// after every submission naming it has finished. `None` where none can
+    /// be placed: the caller commits one, as before.
+    #[track_caller]
+    pub(crate) fn object_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        let buffer = crate::heaps::buffer(
+            &self.device,
+            crate::heaps::Kind::Copies,
+            Pool::Copies,
+            size,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        )?;
+        note_buffer("buffer object's copy", &buffer, size);
+        Some(buffer)
+    }
+
+    /// A buffer of [`crate::heaps::COPIES_MOST`] zeros in the card's memory,
+    /// made once (committed, so zeroed), that nothing writes or views: what
+    /// the copy queue copies over the bytes of an [`Host::object_buffer`]
+    /// the title's do not cover (`crate::shadow`'s `OwnedSend::zeros`). It
+    /// stays in the common state, promoted to a copy source on the copy
+    /// queue. `None` for the whole run if it could not be made (said once):
+    /// buffer objects' copies are then committed, as before.
+    pub(crate) fn object_zeros(&self) -> Option<&'static ID3D12Resource> {
+        static ZEROS: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
+        ZEROS
+            .get_or_init(|| {
+                let buffer = self.uav_buffer(Pool::Copies, crate::heaps::COPIES_MOST);
+                match &buffer {
+                    Some(buffer) => name(buffer, || "zeros for buffer objects' copies".into()),
+                    None => tracing::warn!(
+                        "buffer objects: no buffer of zeros for their copies; each copy is committed on its own (said once)"
+                    ),
+                }
+                buffer
+            })
+            .as_ref()
     }
 
     /// Title memory synchronized with enhanced barriers. Creating the buffer
