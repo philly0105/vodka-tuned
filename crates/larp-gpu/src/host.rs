@@ -1465,9 +1465,7 @@ pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync:
 /// makes at its start).
 pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// The process's private bytes (around the making of lists).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn private_bytes() -> u64 {
+fn process_memory() -> windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS {
@@ -1476,7 +1474,13 @@ pub(crate) fn private_bytes() -> u64 {
     };
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    c.PagefileUsage as u64
+    c
+}
+
+/// The process's private bytes (around the making of lists).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn private_bytes() -> u64 {
+    process_memory().PagefileUsage as u64
 }
 
 /// The process's private memory that is in the PC's physical memory (the
@@ -1629,7 +1633,14 @@ pub(crate) const HITCH_REFLEX: usize = 6;
 pub(crate) const HITCH_FRAME_WAIT: usize = 7;
 pub(crate) const HITCH_HEAPFEED: usize = 8;
 pub(crate) const HITCH_PSO_WAIT: usize = 9;
-static HITCH_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+// Subsets of HITCH_THIN_WAIT: executing queued lists here and waiting on workers.
+pub(crate) const HITCH_THIN_INLINE: usize = 10;
+pub(crate) const HITCH_THIN_BLOCKED: usize = 11;
+pub(crate) const HITCH_THIN_EXTERNAL: usize = 12;
+pub(crate) const HITCH_HEAP_PASS: usize = 13;
+pub(crate) const HITCH_HEAP_WAIT: usize = 14;
+const HITCH_SLOTS: usize = HITCH_HEAP_WAIT + 1;
+static HITCH_US: [std::sync::atomic::AtomicU64; HITCH_SLOTS] = [const { std::sync::atomic::AtomicU64::new(0) }; HITCH_SLOTS];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
@@ -5140,8 +5151,10 @@ thread_local! {
     /// and ahead of the submission's lists ([`Host::card_before`]).
     static CARD_COPIES: std::cell::RefCell<Vec<CardCopy>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The submitting thread's plan for the submission it prepares.
-    static PLANNED: std::cell::RefCell<std::collections::HashMap<usize, Planned>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    /// Keyed by step address and looked up at every copy, fill and refresh
+    /// step while it holds anything ([`FastHash`], not SipHash).
+    static PLANNED: std::cell::RefCell<FastMap<usize, Planned>> =
+        std::cell::RefCell::new(FastMap::default());
 }
 
 /// Whether the submission's plan takes `step` to the card.
@@ -5185,18 +5198,43 @@ fn clone_step_shadow(runs: &[&HostList], list: usize, step_idx: usize) -> Option
 fn plan_card_order(runs: &[&HostList]) {
     let _zone = larp_tracy::zone!("plan_card_order");
     use std::sync::Arc;
-    PLANNED.with(|p| p.borrow_mut().clear());
+    PLANNED.with(|p| p.borrow_mut().reuse());
     CARD_COPIES.with(|c| c.borrow_mut().clear());
     if !(copy_late() || refresh_late() || fill_late()) {
         return;
     }
     // The card copies go in a list of the card's own work.
     let card = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-    let (written, by_copy, owners) = {
+    // Reuse plain ranges and step addresses across submissions. Keep no
+    // resource owners in the scratch space and bound its high-water mark.
+    #[derive(Default)]
+    struct Scratch {
+        written: Vec<(usize, usize)>,
+        by_copy: Vec<(usize, usize, usize)>,
+        items: Vec<Item>,
+    }
+    thread_local! {
+        static SCRATCH: std::cell::Cell<Scratch> = std::cell::Cell::default();
+    }
+    fn recycle(mut scratch: Scratch) {
+        scratch.written.reuse();
+        scratch.by_copy.reuse();
+        // A busy frame can have 14k steps. Retain at most 2 MiB per submitter.
+        if scratch.items.capacity() > (2 << 20) / size_of::<Item>() {
+            scratch.items = Vec::new();
+        } else {
+            scratch.items.clear();
+        }
+        SCRATCH.set(scratch);
+    }
+    let (written, by_copy, owners, mut items) = {
         let line = line();
         if line.written.is_empty() {
             return;
         }
+        let Scratch { mut written, mut by_copy, items } = SCRATCH.take();
+        written.extend_from_slice(&line.written);
+        by_copy.extend_from_slice(&line.by_copy);
         let mut owners: Vec<(usize, Arc<crate::shadow::Shadow>)> = Vec::new();
         for item in &line.line {
             if let Late::Run(flight) = item {
@@ -5209,13 +5247,13 @@ fn plan_card_order(runs: &[&HostList]) {
                 }
             }
         }
-        (line.written.clone(), line.by_copy.clone(), owners)
+        (written, by_copy, owners, items)
     };
     let any_written = |from: usize, to: usize| touches(&written, from, to);
     // The steps, one list after another: (list, step index, step address, kind,
     // the title bytes it touches, the copy pointer it names). Kinds: 0 copy
     // (and its source second), 1 fill, 2 refresh, 3 other reads, 4 shader
-    // writes, 5 a step that may write title memory anywhere.
+    // writes. An unrestricted write settles the entire submission.
     struct Item {
         list: usize,
         step_idx: usize,
@@ -5226,7 +5264,6 @@ fn plan_card_order(runs: &[&HostList]) {
         src: usize,
         shadow_ptr: usize,
     }
-    let mut items: Vec<Item> = Vec::new();
     for (i, list) in runs.iter().enumerate() {
         for (step_idx, step) in list.deferred().copies.iter().enumerate() {
             let at = step as *const Step as usize;
@@ -5240,16 +5277,20 @@ fn plan_card_order(runs: &[&HostList]) {
                 src,
                 shadow_ptr,
             };
-            items.push(match step {
+            let next = match step {
                 &Step::Copy(dst, src, len, _) => item(0, dst, len, src, 0),
                 &Step::Fill(dst, src, len, _) => item(1, src, len, dst, 0),
                 Step::Refresh(shadow, address, len, _) => item(2, *address, *len, 0, Arc::as_ptr(shadow) as usize),
                 Step::Exact(shadow, address, len, _) => item(3, *address, *len, 0, Arc::as_ptr(shadow) as usize),
                 &Step::HostRead(src, len, _) => item(3, src, len, 0, 0),
                 Step::GpuWrite(shadow, address, len) => item(4, *address, *len, 0, Arc::as_ptr(shadow) as usize),
-                Step::Run(_) => item(5, 0, 0, 0, 0),
+                Step::Run(_) => {
+                    recycle(Scratch { written, by_copy, items });
+                    return;
+                }
                 Step::Host(_) => continue,
-            });
+            };
+            items.push(next);
         }
     }
     // The ranges each copy's shaders write in this submission (`GpuWrite`
@@ -5263,15 +5304,7 @@ fn plan_card_order(runs: &[&HostList]) {
     let shaders_write = |copy: usize, before_list: usize, from: usize, to: usize| {
         gpu_writes.get(&copy).is_some_and(|w| w.iter().any(|&(l, a, b)| l < before_list && a < to && from < b))
     };
-    // A step that may write title memory anywhere settles the submission
-    // whatever is planned.
-    if items.iter().any(|t| t.kind == 5) {
-        return;
-    }
-    if fill_late() {
-        let met = items.iter().filter(|t| t.kind == 1 && any_written(t.from, t.to)).count();
-        FILL_LATE[3].fetch_add(met as u64, Ordering::Relaxed);
-    }
+    let mut overlapping_fills = 0;
     let one_owner = |from: usize, to: usize| -> Option<usize> {
         let mut owners = by_copy.iter().filter(|&&(_, a, b)| a < to && from < b).map(|&(o, _, _)| o);
         let first = owners.next()?;
@@ -5282,7 +5315,9 @@ fn plan_card_order(runs: &[&HostList]) {
         !c.writes_stay() && c.offset_in(from as u64).is_some() && c.left(from as u64) >= len as u64
     };
     let key = |c: &Arc<crate::shadow::Shadow>| Arc::as_ptr(c) as usize;
-    let mut plan: std::collections::HashMap<usize, Planned> = std::collections::HashMap::new();
+    // The plan is built in the thread's map itself (emptied above, its
+    // table kept), not a new one that replaced it at every submission.
+    let mut plan: FastMap<usize, Planned> = PLANNED.with(|p| std::mem::take(&mut *p.borrow_mut()));
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
     let mut reads: Vec<usize> = Vec::new();
@@ -5302,6 +5337,7 @@ fn plan_card_order(runs: &[&HostList]) {
                 if !any_written(src, src + len) {
                     continue;
                 }
+                overlapping_fills += 1;
                 if let Some(owner) = one_owner(src, src + len)
                     && let Some(shadow) = crate::shadow::find(src as u64, len as u64)
                     && key(&shadow) == owner
@@ -5466,7 +5502,11 @@ fn plan_card_order(runs: &[&HostList]) {
             _ => {}
         }
     }
+    if overlapping_fills != 0 {
+        FILL_LATE[3].fetch_add(overlapping_fills, Ordering::Relaxed);
+    }
     PLANNED.with(|p| *p.borrow_mut() = plan);
+    recycle(Scratch { written, by_copy, items });
 }
 
 /// After the submission's write-watch asking: takes off the plan
@@ -14248,6 +14288,11 @@ impl Meter {
                     pre_prep_ms = format_args!("{:.1}", h_us[HITCH_PRE_PREP] as f64 / 1e3),
                     gpu_wait_ms = format_args!("{:.1}", h_us[HITCH_GPU_WAIT] as f64 / 1e3),
                     thin_wait_ms = format_args!("{:.1}", h_us[HITCH_THIN_WAIT] as f64 / 1e3),
+                    thin_inline_ms = format_args!("{:.1}", h_us[HITCH_THIN_INLINE] as f64 / 1e3),
+                    thin_blocked_ms = format_args!("{:.1}", h_us[HITCH_THIN_BLOCKED] as f64 / 1e3),
+                    thin_external_ms = format_args!("{:.1}", h_us[HITCH_THIN_EXTERNAL] as f64 / 1e3),
+                    heap_pass_ms = format_args!("{:.1}", h_us[HITCH_HEAP_PASS] as f64 / 1e3),
+                    heap_wait_ms = format_args!("{:.1}", h_us[HITCH_HEAP_WAIT] as f64 / 1e3),
                     reflex_ms = format_args!("{:.1}", h_us[HITCH_REFLEX] as f64 / 1e3),
                     frame_wait_ms = format_args!("{:.1}", h_us[HITCH_FRAME_WAIT] as f64 / 1e3),
                     heapfeed_ms = format_args!("{:.1}", h_us[HITCH_HEAPFEED] as f64 / 1e3),
@@ -14542,6 +14587,15 @@ impl Meter {
                 du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
+            );
+            // Once per report. PageFaultCount includes soft faults and wraps at 2^32.
+            let memory = process_memory();
+            tracing::info!(
+                working_set_mib = memory.WorkingSetSize >> 20,
+                private_mib = memory.PagefileUsage >> 20,
+                page_faults_total = memory.PageFaultCount,
+                available_mib = ?available_physical_ram().map(|bytes| bytes >> 20),
+                "host memory"
             );
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \

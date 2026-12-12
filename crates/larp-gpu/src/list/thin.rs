@@ -229,9 +229,9 @@ impl Front {
         }
         self.words.clear();
         self.last_ref = 0;
-        let refs = std::mem::take(&mut self.refs);
-        if !refs.is_empty() {
-            release_refs(refs);
+        if !self.refs.is_empty() {
+            // Detach outstanding pins before a Release can re-enter this list.
+            release_refs(std::mem::take(&mut self.refs));
         }
     }
 
@@ -289,14 +289,13 @@ impl Front {
         }
         let fresh = take_word_buf();
         let words = std::mem::replace(&mut self.words, fresh);
-        let refs = std::mem::take(&mut self.refs);
         recording.handed.fetch_add(1, Release);
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push_back(words);
-            if !refs.is_empty() {
-                inner.refs.extend(refs);
-            }
+            // Move the pins to the recording, keeping this front's allocation
+            // for its next chunk. Only the recording releases those pins.
+            inner.refs.append(&mut self.refs);
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if !schedule {
@@ -447,6 +446,9 @@ pub(crate) struct Recording {
     /// Number of threads currently waiting on [`Self::moved`]; avoids calling
     /// `Condvar::notify_all()` on every chunk when no submitter is waiting.
     waiters: std::sync::atomic::AtomicU32,
+    /// Threads waiting on [`Self::moved`] for the end only
+    /// ([`Self::wait_done`]): told when it is done, not at each chunk.
+    done_waiters: std::sync::atomic::AtomicU32,
     /// Mirror of `inner.back` for lock-free reads once created.
     back_ptr: std::sync::atomic::AtomicUsize,
     /// Told when chunks are translated and when it is done.
@@ -480,6 +482,7 @@ impl Recording {
             inner: Mutex::default(),
             done: AtomicBool::new(false),
             waiters: std::sync::atomic::AtomicU32::new(0),
+            done_waiters: std::sync::atomic::AtomicU32::new(0),
             back_ptr: std::sync::atomic::AtomicUsize::new(0),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
@@ -542,6 +545,37 @@ impl Recording {
         }
     }
 
+    /// Sleeps until it is translated to its end, woken then and not at each
+    /// chunk (as [`Self::wait`] is). For a recording whose stream is closed
+    /// and handed over in full and that is no longer in [`READY`]: the thread
+    /// that has it runs it to its end, so there is nothing to claim.
+    fn wait_done(&self) {
+        while !self.done() {
+            let inner = held(&self.inner);
+            // `done` is stored under `inner`, and `done_waiters` read there
+            // with it ([`Self::run`]): no end is missed.
+            if self.done() {
+                return;
+            }
+            self.done_waiters.fetch_add(1, AcqRel);
+            // (Timed only as a backstop, as before.)
+            let res = self.moved.wait_timeout(inner, std::time::Duration::from_millis(8));
+            self.done_waiters.fetch_sub(1, Release);
+            drop(res);
+        }
+    }
+
+    /// Publish completion while holding the same lock as wait_done, then
+    /// wake both kinds of waiters before recycling buffers or releasing pins.
+    fn signal_done(&self, inner: std::sync::MutexGuard<'_, Inner>) {
+        self.done.store(true, Release);
+        let wake = self.waiters.load(Acquire) != 0 || self.done_waiters.load(Acquire) != 0;
+        drop(inner);
+        if wake {
+            self.moved.notify_all();
+        }
+    }
+
     fn run_guarded(self: &Arc<Self>) {
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run())).is_err() {
             crate::host::fail(format_args!("a thread that translates lists panicked"));
@@ -559,7 +593,6 @@ impl Recording {
                 if let Some((done_chunk, closed)) = prev.take() {
                     inner.kept.push(done_chunk);
                     self.translated.fetch_add(1, Release);
-                    let wake = self.waiters.load(Acquire) != 0;
                     if closed {
                         inner.closed = true;
                         let kept = std::mem::take(&mut inner.kept);
@@ -570,14 +603,10 @@ impl Recording {
                         } else {
                             Vec::new()
                         };
-                        self.done.store(true, Release);
-                        drop(inner);
+                        self.signal_done(inner);
                         give_back(kept);
                         if !refs.is_empty() {
                             release_refs(refs);
-                        }
-                        if wake {
-                            self.moved.notify_all();
                         }
                         let Some(next_chunk) = next_chunk else {
                             return;
@@ -587,6 +616,7 @@ impl Recording {
                         let (c, _) = prev.take().unwrap();
                         (c, false)
                     } else {
+                        let wake = self.waiters.load(Acquire) != 0;
                         let next_chunk = inner.chunks.pop_front();
                         if next_chunk.is_none() {
                             inner.scheduled = false;
@@ -767,7 +797,11 @@ pub(crate) fn for_external(this: This) -> This {
     let Some(recording) = front.recording.clone() else {
         return std::ptr::null();
     };
-    recording.wait(false);
+    if recording.translated.load(Acquire) < recording.handed.load(Acquire) {
+        let started = std::time::Instant::now();
+        recording.wait(false);
+        crate::host::note_hitch_us(crate::host::HITCH_THIN_EXTERNAL, started.elapsed().as_micros() as u64);
+    }
     recording.back()
 }
 
@@ -792,27 +826,37 @@ pub(crate) fn submitted_as(this: This) -> This {
 /// and lets the submitting thread steal & translate any queued recording in
 /// the batch before ever sleeping on a condvar.
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
-    let thin_t0 = std::time::Instant::now();
-    let mut out = Vec::with_capacity(lists.len());
-    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
-    let mut pending: Vec<Arc<Recording>> = Vec::new();
-    for &l in lists {
-        if !is_front(l) {
-            out.push(l);
-            slots.push(None);
+    use smallvec::SmallVec;
+    use std::time::Instant;
+
+    enum Slot {
+        Direct(This),
+        Recorded(Arc<Recording>),
+    }
+    let thin_t0 = Instant::now();
+    let mut slots = SmallVec::<[Slot; 16]>::with_capacity(lists.len());
+    for &list in lists {
+        if !is_front(list) {
+            slots.push(Slot::Direct(list));
             continue;
         }
-        let front = front(l);
+        let front = front(list);
         front.close();
         front.submitted = true;
-        if let Some(recording) = front.recording.clone() {
-            if !recording.done() {
-                pending.push(recording.clone());
-            }
-            out.push(std::ptr::null());
-            slots.push(Some(recording));
+        if let Some(recording) = &front.recording {
+            slots.push(Slot::Recorded(recording.clone()));
         }
     }
+    // Check after closing the entire batch. Some earlier lists may have
+    // finished while later ones were being handed to workers.
+    let mut pending = SmallVec::<[&Arc<Recording>; 16]>::new();
+    for slot in &slots {
+        if let Slot::Recorded(rec) = slot && !rec.done() {
+            pending.push(rec);
+        }
+    }
+    let mut inline = std::time::Duration::ZERO;
+    let mut blocked = std::time::Duration::ZERO;
     if !pending.is_empty() {
         // Promote every queued recording in this blocking submission to the
         // front of `READY` (preserving batch order) and immediately claim one
@@ -821,7 +865,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         {
             let mut ready = held(&READY);
             if !ready.is_empty() {
-                let mut promoted: Vec<Arc<Recording>> = Vec::new();
+                let mut promoted = SmallVec::<[Arc<Recording>; 16]>::new();
                 for rec in &pending {
                     if !rec.done()
                         && let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec))
@@ -830,65 +874,62 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                         promoted.push(r);
                     }
                 }
-                if let Some((first, rest)) = promoted.split_first() {
-                    first_claimed = Some(first.clone());
-                    for r in rest.iter().rev() {
-                        ready.push_front(r.clone());
-                    }
+                let mut promoted = promoted.into_iter();
+                first_claimed = promoted.next();
+                for rec in promoted.rev() {
+                    ready.push_front(rec);
                 }
             }
         }
-        if let Some(rec) = first_claimed {
-            rec.run_guarded();
-        }
-        // Drain all remaining incomplete recordings: prefer stealing any
-        // queued item in this batch over sleeping on an in-flight item.
-        loop {
-            pending.retain(|r| !r.done());
-            if pending.is_empty() {
-                break;
-            }
-            let claimed = {
-                let mut ready = held(&READY);
-                let mut found = None;
-                for rec in &pending {
-                    if let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec)) {
-                        found = ready.remove(pos);
+        // All still-queued members were promoted in one pass. Once
+        // none are left to claim, only active workers can finish them.
+        if let Some(first) = first_claimed {
+            let started = Instant::now();
+            first.run_guarded();
+            // The queue was promoted in batch order. Each closed recording
+            // can be claimed just once, so advance past earlier claims.
+            let mut remaining = pending.iter();
+            loop {
+                let next = {
+                    let mut ready = held(&READY);
+                    if ready.is_empty() {
                         break;
                     }
-                }
-                found
-            };
-            if let Some(rec) = claimed {
+                    remaining.find_map(|rec| {
+                        let pos = ready.iter().position(|r| Arc::ptr_eq(r, rec))?;
+                        ready.remove(pos)
+                    })
+                };
+                let Some(rec) = next else { break };
                 rec.run_guarded();
-                continue;
             }
-            // All remaining recordings are actively running on `larp-list-*`
-            // threads; wait briefly on the first one.
-            let target = &pending[0];
-            let inner = held(&target.inner);
-            if !target.done() {
-                target.waiters.fetch_add(1, AcqRel);
-                let res = target.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
-                target.waiters.fetch_sub(1, Release);
-                drop(res);
+            inline = started.elapsed();
+        }
+        if pending.iter().any(|rec| !rec.done()) {
+            let started = Instant::now();
+            for rec in &pending {
+                rec.wait_done();
             }
+            blocked = started.elapsed();
         }
     }
-    let mut final_out = Vec::with_capacity(out.len());
-    for (i, slot) in slots.into_iter().enumerate() {
+    drop(pending);
+    let mut out = Vec::with_capacity(slots.len());
+    for slot in slots {
         match slot {
-            None => final_out.push(out[i]),
-            Some(recording) => {
+            Slot::Direct(list) => out.push(list),
+            Slot::Recorded(recording) => {
                 let back = recording.back();
                 if !back.is_null() {
-                    final_out.push(back);
+                    out.push(back);
                 }
             }
         }
     }
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, thin_t0.elapsed().as_micros() as u64);
-    final_out
+    crate::host::note_hitch_us(crate::host::HITCH_THIN_INLINE, inline.as_micros() as u64);
+    crate::host::note_hitch_us(crate::host::HITCH_THIN_BLOCKED, blocked.as_micros() as u64);
+    out
 }
 
 /// Before the title rewrites a global block's table (once a frame): while the
@@ -1772,6 +1813,32 @@ mod table_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+
+    #[test]
+    fn completion_waiter_ignores_progress_and_finishes_on_close() {
+        let rec = Arc::new(Recording::new(0));
+        let waiter = {
+            let rec = rec.clone();
+            std::thread::spawn(move || rec.wait_done())
+        };
+        let t0 = std::time::Instant::now();
+        while rec.done_waiters.load(Acquire) == 0 {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(5), "the waiter never slept");
+            std::thread::yield_now();
+        }
+        assert_eq!(rec.waiters.load(Acquire), 0);
+        assert!(!waiter.is_finished());
+        rec.signal_done(held(&rec.inner));
+        waiter.join().unwrap();
+        assert!(rec.done());
+        assert_eq!(rec.done_waiters.load(Acquire), 0);
+        rec.wait_done();
     }
 }
 

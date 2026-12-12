@@ -152,7 +152,8 @@ struct Noted {
     keys: HashSet<String>,
     fresh: Vec<(String, Vec<u8>)>,
     shaders: HashSet<String>,
-    fresh_shaders: Vec<(String, Vec<u8>)>,
+    /// Shared, not copied: the container is read only when saved.
+    fresh_shaders: Vec<Arc<Shader>>,
     quads: HashSet<String>,
     fresh_quads: Vec<String>,
     drawn: HashSet<String>,
@@ -175,7 +176,7 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
         noted.fresh.push((key.to_owned(), record.body()));
         for s in shaders {
             if noted.shaders.insert(s.hash.clone()) {
-                noted.fresh_shaders.push((s.hash.clone(), s.container.clone()));
+                noted.fresh_shaders.push(s.clone());
             }
         }
     }
@@ -229,19 +230,22 @@ struct Disk {
     shaders: HashSet<String>,
     shaders_whole: u64,
     quads: HashSet<String>,
+    /// Whether the line file may end in a cut-short line.
+    quads_torn: bool,
     drawn: HashSet<String>,
+    drawn_torn: bool,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
 
 /// Writes `bodies`, each behind its length, at `whole` of the file at
 /// `path` (behind `tag` in a new file); the file's length then.
-fn append(path: &Path, whole: u64, tag: &[u8; 8], bodies: &[(String, Vec<u8>)]) -> std::io::Result<u64> {
+fn append<'a>(path: &Path, whole: u64, tag: &[u8; 8], bodies: impl Iterator<Item = &'a [u8]>) -> std::io::Result<u64> {
     let mut out = Vec::new();
     if whole == 0 {
         out.extend_from_slice(tag);
     }
-    for (_, body) in bodies {
+    for body in bodies {
         out.extend_from_slice(&(body.len() as u32).to_le_bytes());
         out.extend_from_slice(body);
     }
@@ -251,6 +255,34 @@ fn append(path: &Path, whole: u64, tag: &[u8; 8], bodies: &[(String, Vec<u8>)]) 
     file.write_all(&out)?;
     file.sync_data()?;
     Ok(whole + out.len() as u64)
+}
+
+/// Appends `keys` a line each to the file at `path`. After a cut-short
+/// line (`torn`) a newline comes first, so the next key does not run into
+/// it; an empty line is skipped by the readers. A failed write may cut a
+/// line short.
+fn append_lines(path: &Path, keys: &[String], torn: &mut bool) -> std::io::Result<()> {
+    let mut out = String::with_capacity(usize::from(*torn) + keys.iter().map(|k| k.len() + 1).sum::<usize>());
+    if *torn {
+        out.push('\n');
+    }
+    for key in keys {
+        out.push_str(key);
+        out.push('\n');
+    }
+    let written =
+        std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut file| file.write_all(out.as_bytes()));
+    *torn = written.is_err();
+    written
+}
+
+/// The non-empty lines of the file at `path`, and whether it ends in a
+/// cut-short line; empty with no file.
+fn read_lines(path: &Path) -> (HashSet<String>, bool) {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let torn = !bytes.is_empty() && !bytes.ends_with(b"\n");
+    let listed = String::from_utf8(bytes).unwrap_or_default();
+    (listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect(), torn)
 }
 
 /// Appends what was put aside and the files lack: the containers first,
@@ -277,17 +309,23 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     }
     let disk = disk.get_or_insert_with(|| {
         let (records, whole) = parse(&std::fs::read(dir.join(FILE)).unwrap_or_default());
-        let (stored, shaders_whole) = parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default());
+        // Only the hashes are kept: the containers stay borrowed, not copied.
+        let bytes = container_bytes();
+        let (stored, shaders_whole) = parse_shaders(&bytes);
+        let (quads, quads_torn) = read_lines(&dir.join(QUADS_FILE));
+        let (drawn, drawn_torn) = read_lines(&dir.join(DRAWN_FILE));
         Disk {
             keys: records.iter().map(Listed::key).collect(),
             whole,
             shaders: stored.into_keys().collect(),
             shaders_whole,
-            quads: quads(),
-            drawn: drawn(),
+            quads,
+            quads_torn,
+            drawn,
+            drawn_torn,
         }
     });
-    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|(hash, _)| !disk.shaders.contains(hash)).collect();
+    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&s.hash)).collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
     let new_drawn: Vec<_> = fresh_drawn.into_iter().filter(|key| !disk.drawn.contains(key)).collect();
@@ -300,10 +338,10 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     };
     if !new_shaders.is_empty() {
-        match append(&dir.join(SHADERS_FILE), disk.shaders_whole, SHADERS_TAG, &new_shaders) {
+        match append(&dir.join(SHADERS_FILE), disk.shaders_whole, SHADERS_TAG, new_shaders.iter().map(|s| s.container.as_slice())) {
             Ok(whole) => {
                 disk.shaders_whole = whole;
-                disk.shaders.extend(new_shaders.into_iter().map(|(hash, _)| hash));
+                disk.shaders.extend(new_shaders.iter().map(|s| s.hash.clone()));
             }
             Err(e) => {
                 put_back(new_shaders, new, new_quads, new_drawn);
@@ -312,7 +350,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     }
     if !new.is_empty() {
-        match append(&dir.join(FILE), disk.whole, TAG, &new) {
+        match append(&dir.join(FILE), disk.whole, TAG, new.iter().map(|(_, body)| body.as_slice())) {
             Ok(whole) => disk.whole = whole,
             Err(e) => {
                 put_back(Vec::new(), new, new_quads, new_drawn);
@@ -323,10 +361,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     let count = new.len();
     disk.keys.extend(new.into_iter().map(|(key, _)| key));
     if !new_quads.is_empty() {
-        let written = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(QUADS_FILE)).and_then(|mut file| {
-            file.write_all(new_quads.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
-        });
-        match written {
+        match append_lines(&dir.join(QUADS_FILE), &new_quads, &mut disk.quads_torn) {
             Ok(()) => disk.quads.extend(new_quads),
             Err(e) => {
                 put_back(Vec::new(), Vec::new(), new_quads, new_drawn);
@@ -335,10 +370,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     }
     if !new_drawn.is_empty() {
-        let written = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(DRAWN_FILE)).and_then(|mut file| {
-            file.write_all(new_drawn.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
-        });
-        match written {
+        match append_lines(&dir.join(DRAWN_FILE), &new_drawn, &mut disk.drawn_torn) {
             Ok(()) => disk.drawn.extend(new_drawn),
             Err(e) => {
                 put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn);
@@ -349,10 +381,10 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     Some(Ok((count, disk.keys.len())))
 }
 
-/// The stored containers of a file's bytes by their hash as logged, and
-/// the length up to the last whole one. Parallelizes blake3 hashing across
+/// The stored containers of a file's bytes by their hash as logged,
+/// borrowed from `bytes`, and the length up to the last whole one. Parallelizes blake3 hashing across
 /// up to 8 threads for large shader stores (`larpcity/larp#4038`).
-fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
+pub(super) fn parse_shaders(bytes: &[u8]) -> (HashMap<String, &[u8]>, u64) {
     if !bytes.starts_with(SHADERS_TAG) {
         return (HashMap::new(), 0);
     }
@@ -371,7 +403,7 @@ fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
     let mut stored = HashMap::with_capacity(slices.len());
     if threads <= 1 || bytes.len() < 256 * 1024 {
         for container in slices {
-            stored.insert(blake3::hash(container).to_hex()[..16].to_owned(), container.to_vec());
+            stored.insert(blake3::hash(container).to_hex()[..16].to_owned(), container);
         }
         return (stored, whole as u64);
     }
@@ -395,32 +427,29 @@ fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
     for (chunk, slot) in chunks.into_iter().zip(results) {
         let hashes = slot.into_inner().unwrap_or_else(|e| e.into_inner()).expect("all chunks hashed");
         for (&container, hash) in chunk.iter().zip(hashes) {
-            stored.insert(hash, container.to_vec());
+            stored.insert(hash, container);
         }
     }
     (stored, whole as u64)
 }
 
-/// The container of every shader a listed creation names, by its hash as
-/// logged; empty with no cache folder or no file.
-pub(crate) fn containers() -> HashMap<String, Vec<u8>> {
-    let Some(dir) = super::blobs::dir() else { return HashMap::new() };
-    parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default()).0
+/// The stored containers file as one buffer, for [`parse_shaders`] to
+/// borrow from; empty with no cache folder or no file.
+pub(super) fn container_bytes() -> Vec<u8> {
+    super::blobs::dir().and_then(|dir| std::fs::read(dir.join(SHADERS_FILE)).ok()).unwrap_or_default()
 }
 
 /// The keys of the pipelines a draw of some run asked a quad mask variant
 /// of.
 pub(crate) fn quads() -> HashSet<String> {
     let Some(dir) = super::blobs::dir() else { return HashSet::new() };
-    let listed = std::fs::read_to_string(dir.join(QUADS_FILE)).unwrap_or_default();
-    listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
+    read_lines(&dir.join(QUADS_FILE)).0
 }
 
 /// The keys of the graphics pipelines actually drawn in earlier runs.
 pub(crate) fn drawn() -> HashSet<String> {
     let Some(dir) = super::blobs::dir() else { return HashSet::new() };
-    let listed = std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap_or_default();
-    listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
+    read_lines(&dir.join(DRAWN_FILE)).0
 }
 
 /// One creation read back from the file.
@@ -566,4 +595,41 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
 pub(crate) fn list() -> Vec<Listed> {
     let Some(dir) = super::blobs::dir() else { return Vec::new() };
     parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shader_index_borrows_complete_containers_only() {
+        // One whole container of 3 bytes, then a length cut short.
+        let bytes = [SHADERS_TAG.as_slice(), &[3, 0, 0, 0, 1, 2, 3, 4, 0]].concat();
+        let (index, whole) = parse_shaders(&bytes);
+        assert_eq!(whole, 15);
+        assert_eq!(index.len(), 1);
+        let container = *index.values().next().unwrap();
+        assert_eq!(container, &[1, 2, 3]);
+        assert_eq!(container.as_ptr(), bytes[12..].as_ptr());
+    }
+
+    #[test]
+    fn line_history_separates_a_cut_short_tail() -> std::io::Result<()> {
+        let path = std::env::temp_dir().join(format!("larp-created-lines-{}.txt", std::process::id()));
+        let keys = ["a".repeat(32), "b".repeat(32)];
+        std::fs::write(&path, format!("{}\r\nbbbb", keys[0]))?;
+        let (read, mut torn) = read_lines(&path);
+        assert!(torn);
+        assert_eq!(read, HashSet::from([keys[0].clone(), "bbbb".to_owned()]));
+        append_lines(&path, &keys[1..], &mut torn)?;
+        assert!(!torn);
+        append_lines(&path, &keys[..1], &mut torn)?;
+        let saved = std::fs::read_to_string(&path)?;
+        let (read, torn) = read_lines(&path);
+        std::fs::remove_file(&path)?;
+        assert_eq!(saved, format!("{a}\r\nbbbb\n{b}\n{a}\n", a = keys[0], b = keys[1]));
+        assert!(!torn);
+        assert!(read.contains(&keys[0]) && read.contains(&keys[1]));
+        Ok(())
+    }
 }

@@ -145,7 +145,11 @@ const SWEEP_FRAMES: u64 = 4;
 const FRAMED_MOST: usize = 1 << 15;
 /// Changes of host copies kept for those that ask what was told since a
 /// count ([`met_since`], [`changes_in`]).
-const LOG: usize = 4096;
+// Keep the same burst depth as the release log used by the heap pass.
+// A gap in either history forces a scan of every buffer slot.
+const LOG: usize = 1 << 14;
+// Keep the original per-view scan bound even when more history is available.
+const VIEW_LOOKBACK: u64 = 4096;
 const BUFFER: u32 = 1;
 
 /// On lines of memory of its own (64 bytes each): what recording threads
@@ -822,7 +826,9 @@ pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
     if log.front().is_none_or(|c| c.0 > after + 1) {
         return None;
     }
-    Some(log.iter().rev().skip_while(|c| c.0 > upto).take_while(|c| c.0 > after).map(|c| (c.1, c.2)).collect())
+    let mut changes = Vec::with_capacity((upto - after).min(LOG as u64) as usize);
+    changes.extend(log.iter().rev().skip_while(|c| c.0 > upto).take_while(|c| c.0 > after).map(|c| (c.1, c.2)));
+    Some(changes)
 }
 
 /// A buffer view's host copy as `super::host::buffer_copy` resolved it: the
@@ -839,7 +845,8 @@ pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (
 /// log no longer has them all.
 pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    log.front().is_some_and(|c| c.0 > stamp + 1) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+    log.back().is_some_and(|c| c.0.saturating_sub(stamp) > VIEW_LOOKBACK)
+        || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
 }
 
 /// Hashes a record's two words; and the keys of the per-list maps

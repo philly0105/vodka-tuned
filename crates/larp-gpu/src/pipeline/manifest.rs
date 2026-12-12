@@ -51,8 +51,23 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
-/// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 44] = [
+/// diagnostics, and this switch itself. Draw distance, population and
+/// the frame cap change title settings only. The blob folder is a
+/// separate identity input ([`Parts::dir`]).
+const RUNTIME_ONLY: [&str; 57] = [
+    "LARP_PIPELINE_WORKERS",
+    "LARP_SUBRENDER_WORKERS",
+    "LARP_DSTORAGE_WORKERS",
+    "LARP_THIN_THREADS",
+    "LARP_DATA_DIR",
+    "LARP_INPUT_SCRIPT",
+    "LARP_PERF_OVERLAY",
+    "LARP_OVERLAY_THEME",
+    "LARP_FRAME_RATE",
+    "LARP_DRAW_SCALE",
+    "LARP_CROWD_DENSITY",
+    "LARP_TRAFFIC_DENSITY",
+    "LARP_NO_TEARING",
     "LARP_THIN_PRIORITY",
     "LARP_THIN_CORES",
     "LARP_BG_ECORES",
@@ -653,6 +668,45 @@ mod tests {
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
         assert_eq!(names, [&b"LARP_PRELOADX"[..], b"LARP_SHADER_REPLACE", b"Larp_Pipeline_Blobs", b"VKD3D_CONFIG"]);
+    }
+
+    #[test]
+    fn worker_overlay_data_dir_and_pacing_knobs_keep_the_identity() {
+        let knobs = [
+            "LARP_PIPELINE_WORKERS", "LARP_IN_WORLD_PIPELINE_WORKERS", "LARP_SUBRENDER_WORKERS",
+            "LARP_DSTORAGE_WORKERS", "LARP_THIN_THREADS", "LARP_PRELOAD_THREADS", "LARP_PRELOAD_CPU",
+            "LARP_DATA_DIR", "LARP_INPUT_SCRIPT", "LARP_PERF_OVERLAY", "LARP_OVERLAY_THEME", "LARP_FRAME_RATE",
+            "LARP_DRAW_SCALE", "LARP_CROWD_DENSITY", "LARP_TRAFFIC_DENSITY",
+            "LARP_NO_TEARING", "larp_frame_rate",
+        ];
+        let kept = [("LARP_SHADER_REPLACE", "a"), ("VKD3D_CONFIG", "b")];
+        let with = |extra: &[(&str, &str)]| {
+            blob_env(kept.iter().chain(extra).map(|(k, v)| (OsString::from(k), OsString::from(v))))
+        };
+        let base = with(&[]);
+        for knob in knobs {
+            assert!(!affects_blobs(OsStr::new(knob)), "{knob} is in the identity");
+            for value in ["1", "8", "max", "D:/saves", "off"] {
+                assert_eq!(with(&[(knob, value)]), base, "{knob}={value} changed the identity");
+            }
+        }
+    }
+
+    #[test]
+    fn neighbours_of_the_runtime_knobs_stay_in_the_identity() {
+        // Near names that may change a description, or that no reader has
+        // shown to be runtime-only, are still hashed.
+        for input in [
+            "LARP_CACHE_DIR", "LARP_PIPELINE_BLOBS", "LARP_SHADER_SAVE", "LARP_FRAME_GENERATION",
+            "LARP_FRAME_GENERATOR", "LARP_FRAME_RATEX", "LARP_DATA_DIRS", "LARP_OVERLAY", "LARP_WORKERS",
+            "LARP_HOST_FLOAT", "LARP_DXIL", "LARP_RT", "LARP_UPSCALER", "VKD3D_CONFIG",
+        ] {
+            assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
+        }
+        let mut names = RUNTIME_ONLY.to_vec();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), RUNTIME_ONLY.len(), "a runtime-only name is listed twice");
     }
 
     #[test]

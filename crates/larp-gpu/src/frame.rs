@@ -10,8 +10,8 @@
 //! the clock to presentation if a title paces by them.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -78,16 +78,61 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 static LIVE_OVERRIDE_US: AtomicU64 = AtomicU64::new(0);
 static LIVE_OVERRIDE_UNTIL: AtomicU64 = AtomicU64::new(0);
 
+/// The initial title setting may never reach SetFrameIntervalX. An opt-in
+/// clock floor also applies to the first frame, before the title asks.
+const PACE_ENV: &str = "VODKA_BASE_PACE_FPS";
+const PACE_FPS_RANGE: std::ops::RangeInclusive<u32> = 10..=240;
+static TITLE_US: AtomicU64 = AtomicU64::new(16_667);
+
+/// A frame rate's interval in microseconds, to the nearest.
+fn fps_us(fps: u32) -> u64 {
+    (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps)
+}
+
+/// [`PACE_ENV`]'s value as frames a second, if it turns base pacing on.
+fn parse_pace_fps(value: Option<&str>) -> Option<u32> {
+    value?.trim().parse::<u32>().ok().filter(|f| PACE_FPS_RANGE.contains(f))
+}
+
+fn base_pace() -> Option<&'static AtomicU64> {
+    static PACE: OnceLock<Option<AtomicU64>> = OnceLock::new();
+    PACE.get_or_init(|| {
+        let value = std::env::var(PACE_ENV).ok()?;
+        let Some(fps) = parse_pace_fps(Some(&value)) else {
+            tracing::warn!(value, "ignoring invalid {PACE_ENV}, expected 10 to 240 fps");
+            return None;
+        };
+        tracing::info!(fps, interval_us = fps_us(fps), "frame interval: base pacing on");
+        Some(AtomicU64::new(fps_us(fps)))
+    }).as_ref()
+}
+
+fn pace_us() -> u64 {
+    base_pace().map_or(0, |pace| pace.load(Ordering::Relaxed))
+}
+
+/// `interval` held to at least `floor_us` (0: unchanged).
+fn paced(interval: Duration, floor_us: u64) -> Duration {
+    interval.max(Duration::from_micros(floor_us))
+}
+
 /// Applies a live `frame_rate` cap from the layer's F10 settings menu immediately
 /// and shields the clock against the title's stale `SetFrameIntervalX` calls
 /// emitted during the same settings commit (#219).
 pub fn apply_live_fps(fps: Option<u32>) {
-    let Some(fps) = fps.filter(|&f| f > 0) else {
+    let fps = fps.filter(|&f| f > 0);
+    if let Some(pace) = base_pace() {
+        pace.store(fps.map_or(0, fps_us), Ordering::Relaxed);
+        if fps.is_none() {
+            set_clock_interval(Duration::from_micros(TITLE_US.load(Ordering::Relaxed)));
+        }
+    }
+    let Some(fps) = fps else {
         LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
         LIVE_OVERRIDE_UNTIL.store(0, Ordering::Relaxed);
         return;
     };
-    let us = (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps);
+    let us = fps_us(fps);
     let until = FRAME.load(Ordering::Relaxed).saturating_add(4);
     LIVE_OVERRIDE_US.store(us, Ordering::Relaxed);
     LIVE_OVERRIDE_UNTIL.store(until, Ordering::Release);
@@ -138,15 +183,11 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = effective_interval_us(length);
+    TITLE_US.store(if length == 0 { 16_667 } else { u64::from(length) }, Ordering::Relaxed);
+    let interval = paced(effective_interval_us(length), pace_us());
     tracing::info!(?interval, asked_us = length, "frame interval: asked by the title");
     set_clock_interval(interval);
     S_OK
-}
-
-/// The clock's interval now (a sixtieth before the title set one).
-fn clock_interval() -> Duration {
-    clock().as_ref().map_or(SIXTIETH, |c| c.interval)
 }
 
 /// Device method: events are scheduled at every tick.
@@ -173,25 +214,53 @@ fn last(kind: u32) -> &'static AtomicU64 {
     &LAST[(kind as usize).min(LAST.len() - 1)]
 }
 
-/// The next tick after now and after the last one a wait for `kind` ended
-/// on (an event happens once per tick: a wait woken a little early must not
-/// let the next one end on the same tick), and how long until it.
-fn next_tick(kind: u32) -> (u64, Duration) {
+/// Resolve the wait and any clock restart together so a concurrent
+/// interval change cannot be overwritten by a late frame.
+fn next_tick(kind: u32, limit: Duration) -> (u64, Duration, bool) {
+    let floor_us = pace_us();
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: SIXTIETH,
+        interval: paced(SIXTIETH, floor_us),
         first: 0,
     });
-    let elapsed = c.start.elapsed().as_nanos();
-    let interval = c.interval.as_nanos().max(1);
-    let tick =
-        (c.first + (elapsed / interval + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
-    let at = u128::from(tick - c.first) * interval;
+    let last_tick = last(kind).load(Ordering::Relaxed);
+    let now = Instant::now();
+    let (tick, wait) = tick_after(c.first, (now - c.start).as_nanos(), c.interval.as_nanos(), last_tick);
+    let poll = limit < c.interval;
+    let Some(passed) = passed_tick(tick, wait, limit, last_tick) else {
+        return (tick, wait, poll);
+    };
+    // The title polls origin for a token. Only a late blocking wait
+    // can restart the schedule, once per tick across all event kinds.
+    if restart(floor_us, kind, poll, passed, c.first) {
+        c.start = now;
+        c.first = passed;
+    }
+    (passed, Duration::ZERO, poll)
+}
+
+fn restart(floor_us: u64, kind: u32, poll: bool, passed: u64, first: u64) -> bool {
+    floor_us != 0 && kind != ORIGIN && !poll && passed > first
+}
+
+/// Next absolute tick, strictly after the one already delivered for this event.
+fn tick_after(first: u64, elapsed_ns: u128, interval_ns: u128, last: u64) -> (u64, Duration) {
+    let interval = interval_ns.max(1);
+    let tick = (first + (elapsed_ns / interval + 1) as u64).max(last + 1);
+    let at = u128::from(tick - first) * interval;
     (
         tick,
-        Duration::from_nanos(at.saturating_sub(elapsed) as u64),
+        Duration::from_nanos(at.saturating_sub(elapsed_ns) as u64),
     )
+}
+
+/// For a blocking wait (its time-out reaches `wait`) whose next tick is
+/// `tick`: the tick that passed since the last wait for the event ended on
+/// `last` (a frame took longer than a tick), which the wait ends on at once.
+/// `None` for polls and for waits on time.
+fn passed_tick(tick: u64, wait: Duration, limit: Duration, last: u64) -> Option<u64> {
+    (limit >= wait && tick > last + 1).then(|| tick - 1)
 }
 
 /// Device method: blocks until the next tick (or the time-out); an origin
@@ -209,25 +278,13 @@ pub(crate) extern "system" fn wait(
     larp_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
-    // A poll: its time is up before the clock's next tick can come.
-    let _timed = crate::framewaits::call(if limit < clock_interval() {
+    let (tick, wait, poll) = next_tick(kind, limit);
+    let _timed = crate::framewaits::call(if poll {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
     });
-    // A blocking wait for an event that has happened since the last wait
-    // for it ended (a frame took longer than a tick) ends at once, on the
-    // tick that passed: sleeping on to the next one cost 17 ms of every
-    // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
-    // time-out shorter than a tick) answer as before.
-    if limit >= wait
-        && tick > last(kind).load(Ordering::Relaxed) + 1
-    {
-        tick -= 1;
-        wait = Duration::ZERO;
-    }
     let wait_us = wait.min(limit).as_micros() as u64;
     crate::framewaits::slept(wait_us);
     crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
@@ -337,5 +394,121 @@ mod tests {
 
         apply_live_fps(None);
         FRAME.store(saved_frame, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn base_pace_reads_whole_frame_rates_in_range_only() {
+        assert_eq!(parse_pace_fps(None), None);
+        assert_eq!(parse_pace_fps(Some("")), None);
+        assert_eq!(parse_pace_fps(Some("abc")), None);
+        assert_eq!(parse_pace_fps(Some("40.5")), None);
+        assert_eq!(parse_pace_fps(Some("-40")), None);
+        assert_eq!(parse_pace_fps(Some("0")), None);
+        assert_eq!(parse_pace_fps(Some("9")), None);
+        assert_eq!(parse_pace_fps(Some("241")), None);
+        assert_eq!(parse_pace_fps(Some("10")), Some(10));
+        assert_eq!(parse_pace_fps(Some(" 40\r\n")), Some(40));
+        assert_eq!(parse_pace_fps(Some("240")), Some(240));
+        assert_eq!(fps_us(40), 25_000);
+        assert_eq!(fps_us(60), 16_667);
+        assert_eq!(fps_us(30), 33_333);
+    }
+
+    #[test]
+    fn base_pace_is_a_floor_and_off_leaves_the_interval_alone() {
+        let forty = Duration::from_micros(25_000);
+        // Off (0): the title's interval as it is.
+        assert_eq!(paced(SIXTIETH, 0), SIXTIETH);
+        assert_eq!(paced(Duration::from_micros(33_333), 0), Duration::from_micros(33_333));
+        // On: a shorter interval is raised, a longer one (a lower cap) kept.
+        assert_eq!(paced(SIXTIETH, 25_000), forty);
+        assert_eq!(paced(Duration::from_micros(33_333), 25_000), Duration::from_micros(33_333));
+    }
+
+    #[test]
+    fn only_late_blocking_non_origin_events_restart_a_paced_clock() {
+        assert!(restart(25_000, 2, false, 11, 10));
+        assert!(!restart(25_000, ORIGIN, false, 11, 10));
+        assert!(!restart(25_000, 2, true, 11, 10));
+        assert!(!restart(25_000, 2, false, 11, 11));
+        assert!(!restart(0, 2, false, 11, 10));
+    }
+
+    #[test]
+    fn tick_arithmetic_and_the_passed_tick_rule() {
+        let iv = 25_000_000u128;
+        // On a fresh clock the next tick is a whole interval away.
+        assert_eq!(tick_after(7, 0, iv, 0), (8, Duration::from_millis(25)));
+        // Part way through a tick: the rest of it.
+        assert_eq!(tick_after(7, 10_000_000, iv, 7), (8, Duration::from_millis(15)));
+        // A wait already ended on tick 8: never the same tick again.
+        assert_eq!(tick_after(7, 10_000_000, iv, 8), (9, Duration::from_millis(40)));
+        let forever = Duration::from_secs(1);
+        // On time: no passed tick.
+        assert_eq!(passed_tick(8, Duration::from_millis(15), forever, 7), None);
+        // A tick passed since the last wait: end at once on it.
+        assert_eq!(passed_tick(10, Duration::from_millis(5), forever, 7), Some(9));
+        // A poll (time-out short of the wait) is answered as before.
+        assert_eq!(passed_tick(10, Duration::from_millis(5), Duration::from_millis(1), 7), None);
+    }
+
+    /// The flip wait before each present, in nanoseconds, by the rules of
+    /// [`wait`]: present times for frames that take `work_ms` each.
+    fn presents(work_ms: &[u64], interval_ms: u64, base_pacing: bool) -> Vec<u64> {
+        let ms = 1_000_000u128;
+        let interval = u128::from(interval_ms) * ms;
+        let limit = Duration::from_secs(1);
+        let (mut start, mut first, mut last, mut now) = (0u128, 0u64, 0u64, 0u128);
+        let mut out = Vec::new();
+        for &work in work_ms {
+            now += u128::from(work) * ms;
+            let (mut tick, mut wait) = tick_after(first, now - start, interval, last);
+            if let Some(passed) = passed_tick(tick, wait, limit, last) {
+                tick = passed;
+                wait = Duration::ZERO;
+                if restart(if base_pacing { interval_ms * 1000 } else { 0 }, 2, false, passed, first) {
+                    start = now;
+                    first = passed.max(last);
+                }
+            }
+            // One wait a frame, never longer than an interval.
+            assert!(wait.as_nanos() <= interval);
+            now += wait.as_nanos();
+            last = last.max(tick);
+            out.push((now / ms) as u64);
+        }
+        out
+    }
+
+    fn intervals(at: &[u64]) -> Vec<u64> {
+        std::iter::once(at[0]).chain(at.windows(2).map(|w| w[1] - w[0])).collect()
+    }
+
+    #[test]
+    fn base_pacing_gives_whole_intervals_after_a_missed_tick_and_never_drifts() {
+        // A 60 ms hitch and a 27 ms frame among 10 ms frames, at 40 fps.
+        let work = [10, 10, 10, 60, 10, 10, 27, 10, 10];
+        // Default: after a late frame the next present comes on the old
+        // grid (15 ms and 23 ms catch-up frames); unchanged.
+        let default = presents(&work, 25, false);
+        assert_eq!(intervals(&default), [25, 25, 25, 60, 15, 25, 27, 23, 25]);
+        // Base pacing: every frame takes max(interval, its work): no short
+        // frame after a hitch, no wait added to a late one.
+        let paced = presents(&work, 25, true);
+        let want: Vec<u64> = work.iter().map(|&w| w.max(25)).collect();
+        assert_eq!(intervals(&paced), want);
+        // Frames on time stay on exact whole intervals: no drift over a run.
+        let steady = presents(&[10; 400], 25, true);
+        assert_eq!(steady.last(), Some(&(400 * 25)));
+        assert!(intervals(&steady).iter().all(|&i| i == 25));
+    }
+
+    #[test]
+    fn base_pacing_does_not_slow_frames_slower_than_the_pace() {
+        // Frames that take longer than the interval present as soon as
+        // they are done, as by default: the pace never adds to them.
+        let work = [30, 31, 45, 33, 26];
+        assert_eq!(intervals(&presents(&work, 25, true)), work);
+        assert_eq!(intervals(&presents(&work, 25, false)), work);
     }
 }

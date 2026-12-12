@@ -4425,7 +4425,9 @@ impl State {
                 if completed.load(Ordering::Acquire) >= stamp {
                     return None;
                 }
+                let started = std::time::Instant::now();
                 let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                crate::host::note_hitch_us(crate::host::HITCH_HEAP_WAIT, started.elapsed().as_micros() as u64);
                 (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
             }
             fn finish(self) {
@@ -4646,7 +4648,12 @@ impl State {
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
-        HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let pass_us = started.elapsed().as_micros() as u64;
+        HEAP_BUFFER_MICROS.fetch_add(pass_us, Ordering::Relaxed);
+        crate::host::note_hitch_us(crate::host::HITCH_HEAP_PASS, pass_us);
+        if all {
+            tracing::info!(slots = slots.len(), pass_us, "heap buffer views: full scan");
+        }
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);
@@ -6149,7 +6156,8 @@ impl State {
                             let bit = 1u64 << (k % 64);
                             table_plan.slot_bits.get(idx).is_some_and(|w| w & bit != 0)
                                 && (table_plan.named_bits.get(idx).is_some_and(|w| w & bit != 0)
-                                    || picks.contains(&k))
+                                    // `picks` is sorted and deduplicated (as `Reads::has` relies on).
+                                    || picks.binary_search(&k).is_ok())
                         }));
                 let cached_own = if cfg!(not(feature = "diagnostics"))
                     && needs_byte_views
@@ -6162,6 +6170,8 @@ impl State {
                     None
                 };
                 if !needs_byte_views || cached_own.is_some() {
+                    #[cfg(feature = "diagnostics")]
+                    let pipeline = self.pipeline;
                     if let Some(built) = self.built_mut_opt(compute, at) {
                         if built.counts != now {
                             if built.counts.buffers != now.buffers || built.counts.textures != now.textures {
@@ -6204,7 +6214,7 @@ impl State {
                                     && let Some(View::Constant(address, size)) = crate::descriptor::view(table + k as u64 * 32)
                                 {
                                     let place = (std::ptr::from_ref(t) as usize, slot, dword);
-                                    crate::constcheck::read_past(place, address, size, end, computed, || program_of(self.pipeline, t));
+                                    crate::constcheck::read_past(place, address, size, end, computed, || program_of(pipeline, t));
                                 }
                             }
                         }

@@ -1328,7 +1328,8 @@ fn listed() {
         // disk are passed over undescribed (`Pending::make`).
         super::manifest::load();
         let list = super::created::list();
-        let containers = super::created::containers();
+        let bytes = super::created::container_bytes();
+        let (containers, _) = super::created::parse_shaders(&bytes);
         let with_variant = super::created::quads();
         let drawn_keys = prior_draws();
         let target_sets: HashSet<String> = list
@@ -1767,8 +1768,27 @@ fn start(p: &Arc<Pending>, priority: u8) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
-        AVAILABLE.notify_one();
+        drop(queue);
+        let bulk = bulk_building();
+        let eligible = if bulk {
+            usize::MAX
+        } else if priority == REQUESTED {
+            in_world_requested_cap()
+        } else {
+            in_world_worker_cap()
+        };
+        if wakes_all_workers(bulk, eligible, WORKERS.load(Ordering::Relaxed)) {
+            AVAILABLE.notify_all();
+        } else {
+            AVAILABLE.notify_one();
+        }
     }
+}
+
+/// In play, an idle worker outside the cap cannot pop this job in `next`.
+/// Waking only that worker would leave the job queued until the next push or draw.
+fn wakes_all_workers(bulk: bool, eligible: usize, started: u64) -> bool {
+    !bulk && (eligible as u64) < started
 }
 
 /// How many pipeline workers may run concurrently during active gameplay
@@ -2243,9 +2263,12 @@ fn sync_driver_compiler_priority(bulk: bool) {
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
-        let mut running = false;
         let (steady, while_held) = worker_count();
-        for i in 0..while_held {
+        // Keep worker indices contiguous even if a spawn fails. The caps in
+        // `next` apply to indices, and wakeups use the number of workers.
+        let mut started = 0;
+        for _ in 0..while_held {
+            let i = started;
             let spawned = std::thread::Builder::new()
                 .name(format!("larp-pipelines-{i}"))
                 .spawn(move || {
@@ -2286,11 +2309,11 @@ fn workers() -> bool {
             if let Err(e) = spawned {
                 tracing::warn!(error = %e, "host pipeline workers: one not started");
             } else {
+                started += 1;
                 WORKERS.fetch_add(1, Ordering::Relaxed);
-                running = true;
             }
         }
-        running
+        started > 0
     })
 }
 
@@ -2442,5 +2465,18 @@ mod tests {
         assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+    }
+
+    #[test]
+    fn in_play_pushes_wake_every_worker_when_some_may_not_pop() {
+        // Bulk building: every worker pops, one wakeup suffices.
+        assert!(!wakes_all_workers(true, usize::MAX, 16));
+        assert!(!wakes_all_workers(true, 3, 16));
+        // In play with more workers than may pop: wake them all.
+        assert!(wakes_all_workers(false, 3, 16));
+        assert!(wakes_all_workers(false, 1, 2));
+        // Every started worker may pop: one wakeup reaches an eligible one.
+        assert!(!wakes_all_workers(false, 3, 3));
+        assert!(!wakes_all_workers(false, 8, 4));
     }
 }
