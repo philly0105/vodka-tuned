@@ -1546,6 +1546,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         let mut invalidates_twin = false;
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+            // Its contents are undefined from here: no longer those of its
+            // last upload at an event (`crate::texevents` `repeat`).
+            if texture.discards_contents() {
+                read.copies[at].note_unkept();
+            }
             invalidates_twin |= texture.discards_contents();
         }
         if invalidates_twin {

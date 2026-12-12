@@ -296,6 +296,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return true;
     }
     crate::list::uses(list, placed, COPY_DEST);
+    // Its host copy now holds the source's texels, not its last upload at an
+    // event (`crate::texevents` `repeat`).
+    if let Some(copy) = crate::resource::host_copy_made(placed) {
+        copy.note_unkept();
+    }
     let through = match plan.as_ref() {
         AliasPlan::Direct => {
             ALIAS_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);

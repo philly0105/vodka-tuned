@@ -3189,6 +3189,199 @@ struct Fed {
     layout: larp_formats::texture::Layout,
     /// By the first level uploaded (0: all).
     footprints: Vec<(u32, Arc<Footprints>)>,
+    /// What the last upload queued into the host copy was made from, where
+    /// that was a video write-back hashed for [`repeat`]; none after any
+    /// other upload (an Unmap, a lock, the making) and until the first.
+    /// Set under the objects' lock together with the upload's push.
+    last: Option<Last>,
+}
+
+/// `LARP_VIDEO_REPEATS`: whether a video write-back whose source bytes
+/// repeat the last upload into a host copy is skipped ([`repeat`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Repeats {
+    Off,
+    On,
+    /// Diagnostics builds: every write-back uploads, and those that would
+    /// have been skipped are counted, their detiled bytes compared with the
+    /// last upload's.
+    Shadow,
+}
+
+/// `LARP_VIDEO_REPEATS` (`value`; none: unset): unset, empty, `on` or `1`
+/// is on; `0` or `off` is off; `shadow` is shadow in a `diagnostics` build
+/// and off in others. Anything else is on. Also whether the value was
+/// understood (else the caller warns).
+fn parse_repeats(value: Option<&str>, diagnostics: bool) -> (Repeats, bool) {
+    let Some(value) = value.map(str::trim) else { return (Repeats::On, true) };
+    if value.is_empty() || value == "1" || value.eq_ignore_ascii_case("on") {
+        (Repeats::On, true)
+    } else if value == "0" || value.eq_ignore_ascii_case("off") {
+        (Repeats::Off, true)
+    } else if value.eq_ignore_ascii_case("shadow") {
+        if diagnostics { (Repeats::Shadow, true) } else { (Repeats::Off, false) }
+    } else {
+        (Repeats::On, false)
+    }
+}
+
+/// [`Repeats`] as `LARP_VIDEO_REPEATS` sets it, read once.
+fn video_repeats() -> Repeats {
+    static MODE: OnceLock<Repeats> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var("LARP_VIDEO_REPEATS").ok();
+        let (mode, understood) = parse_repeats(value.as_deref(), cfg!(feature = "diagnostics"));
+        if !understood {
+            tracing::warn!(
+                value = ?value,
+                ?mode,
+                "texture events: LARP_VIDEO_REPEATS takes on, 1, 0, off, or shadow in a diagnostics build; taken as \
+                 the mode given"
+            );
+        }
+        tracing::info!(
+            ?mode,
+            "texture events: a video write-back whose source bytes repeat the last upload into a host copy is \
+             skipped (LARP_VIDEO_REPEATS: on, off, shadow)"
+        );
+        mode
+    })
+}
+
+/// What an upload into a host copy at a video write-back was made from:
+/// the window-B address read, the bytes read there (`size`, of which the
+/// runs `runs`), the first title level uploaded, and the hash of the runs
+/// read ([`hash_runs`]). The detile is a pure function of these and of the
+/// layout and footprints [`Fed`] keeps per host copy, so two uploads equal
+/// in them leave the copy with the same bytes.
+#[derive(Clone, Debug)]
+struct Last {
+    address: u64,
+    size: usize,
+    runs: Vec<(u64, u64)>,
+    first: u32,
+    hash: blake3::Hash,
+    /// Diagnostics, shadow mode: the hash of the bytes the upload detiled.
+    /// Not part of [`Last::same_source`].
+    #[cfg(feature = "diagnostics")]
+    detiled: Option<blake3::Hash>,
+}
+
+impl Last {
+    fn new(address: u64, size: usize, runs: Vec<(u64, u64)>, first: u32, hash: blake3::Hash) -> Last {
+        Last {
+            address,
+            size,
+            runs,
+            first,
+            hash,
+            #[cfg(feature = "diagnostics")]
+            detiled: None,
+        }
+    }
+
+    /// Whether `other` was made from the same bytes, read and placed the
+    /// same way (field by field: the diagnostics hash of the detiled bytes
+    /// is left out, it is what shadow mode checks).
+    fn same_source(&self, other: &Last) -> bool {
+        self.address == other.address
+            && self.size == other.size
+            && self.runs == other.runs
+            && self.first == other.first
+            && self.hash == other.hash
+    }
+
+    /// Diagnostics: with the hash of the bytes its upload detiled.
+    fn with_detiled(self, _detiled: Option<blake3::Hash>) -> Last {
+        #[cfg(feature = "diagnostics")]
+        {
+            Last { detiled: _detiled, ..self }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        self
+    }
+
+    /// Diagnostics: the hash of the bytes its upload detiled (none in other
+    /// builds).
+    fn detiled_hash(&self) -> Option<blake3::Hash> {
+        #[cfg(feature = "diagnostics")]
+        {
+            self.detiled
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        None
+    }
+}
+
+/// Whether an upload made from `now` into a host copy may be skipped: the
+/// last upload queued into the same host copy (`last`, kept with it in
+/// [`Fed`]) was made from the same bytes the same way, the copy is fed, and
+/// no writer other than the uploads may have changed it since (`unkept`:
+/// `crate::resource::HostTexture::unkept`). The copy then already holds, or
+/// will hold once that upload runs, what this one would put there.
+fn repeat(last: Option<&Last>, now: &Last, fed: bool, unkept: bool) -> bool {
+    fed && !unkept && last.is_some_and(|l| l.same_source(now))
+}
+
+/// What [`Fed::last`] becomes when an upload of `fill` made from `now` is
+/// queued: only a video write-back's is kept. An Unmap (a lock's write
+/// among them) or a making uploads bytes no later write-back compares with.
+fn last_after(fill: Fill, now: Option<Last>) -> Option<Last> {
+    match fill {
+        Fill::Video { .. } => now,
+        Fill::Unmap | Fill::Made => None,
+    }
+}
+
+/// Since the last [`video_repeats_line`]: video uploads skipped as repeats,
+/// their bytes, and video uploads made (in every build).
+static REPEATED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The video repeats since the last call, for the card memory summary
+/// (`crate::cardmem`): counted from zero again.
+pub(crate) fn video_repeats_line() -> String {
+    let [skipped, bytes, uploaded] = REPEATED.each_ref().map(|n| n.swap(0, Relaxed));
+    repeats_text(skipped, bytes, uploaded)
+}
+
+fn repeats_text(skipped: u64, bytes: u64, uploaded: u64) -> String {
+    format!(
+        "{skipped} of {} video plane uploads skipped, {} MiB not uploaded",
+        skipped + uploaded,
+        bytes >> 20
+    )
+}
+
+/// Detiles a job's subresources into upload memory `data`
+/// ([`crate::texture::detile_into`]). `shadow`: through a buffer of this
+/// thread's, zeroed first so the bytes no part writes are the same each
+/// time, hashed and then copied into `data` (upload memory is
+/// write-combined: never read back); with the hash. `None`: not detiled.
+fn detile_job(
+    layout: &larp_formats::texture::Layout,
+    tiled: &[u8],
+    data: *mut u8,
+    f: &Footprints,
+    shadow: bool,
+) -> Option<Option<blake3::Hash>> {
+    if !shadow {
+        return crate::texture::detile_into(layout, tiled, data, &f.parts).then_some(None);
+    }
+    thread_local! {
+        static DETILED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    DETILED.with_borrow_mut(|bytes| {
+        let total = f.total as usize;
+        bytes.clear();
+        bytes.resize(total, 0);
+        if !crate::texture::detile_into(layout, tiled, bytes.as_mut_ptr(), &f.parts) {
+            return None;
+        }
+        let hash = blake3::hash(bytes);
+        // SAFETY: the upload memory cut for the job holds `f.total` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, total) };
+        Some(Some(hash))
+    })
 }
 
 /// A title texture's lock pairing: the frames of the Maps open (oldest
@@ -3606,7 +3799,11 @@ const LOCK_COUNTS: Counts = Counts { textures: LOCK_TEXTURES, bytes: LOCK_BYTES,
 /// no host copy (its making fills it), one the host wrote (unless `counts`
 /// takes those: a lock's write), one with no
 /// console layout, a texture made for placed views that does not take its
-/// contents from this memory's events. No event is skipped as a repeat.
+/// contents from this memory's events. With `LARP_VIDEO_REPEATS` on
+/// ([`video_repeats`]), a video write-back's upload into a host copy whose
+/// source bytes and placement repeat the last upload queued into it, and
+/// which no other writer may have changed since ([`repeat`]), is skipped:
+/// the copy counts as fed as if uploaded. No other event is.
 /// With `from` above 0 only the levels from `from` of each slice go, and
 /// only their runs of the memory are read ([`runs`]; a texture whose slices
 /// are not the title's goes whole). The textures uploaded.
@@ -3662,7 +3859,10 @@ fn feed_made(
                 return None;
             }
             with_objects(|o| {
-                o.fed.insert(key, Fed { host: Arc::downgrade(&host), layout: layout.clone(), footprints: Vec::new() })
+                o.fed.insert(
+                    key,
+                    Fed { host: Arc::downgrade(&host), layout: layout.clone(), footprints: Vec::new(), last: None },
+                )
             });
             Some(layout)
         });
@@ -3697,33 +3897,91 @@ fn feed_made(
             add(counts.left + kind, 1);
             continue;
         };
-        jobs.push((t.resource, kind, host, layout, footprints, runs));
+        jobs.push((t.resource, kind, host, layout, footprints, runs, first));
     }
     if jobs.is_empty() {
         stated(address, fill, from);
         return 0;
     }
-    let size = jobs.iter().map(|(_, _, _, layout, _, _)| layout.size as usize).max().unwrap_or(0);
-    let runs = union(jobs.iter().flat_map(|(.., runs)| runs.iter().copied()).collect());
+    let size = jobs.iter().map(|(_, _, _, layout, ..)| layout.size as usize).max().unwrap_or(0);
+    let runs = union(jobs.iter().flat_map(|(_, _, _, _, _, runs, _)| runs.iter().copied()).collect());
+    // Only a video write-back is looked at as a repeat ([`repeat`]):
+    // `Fill::Video` comes from `video_plane` alone, so Unmaps, locks and
+    // makings always upload.
+    let repeats = if matches!(fill, Fill::Video { .. }) { video_repeats() } else { Repeats::Off };
     let mut hash = None;
     let mut fed = Vec::with_capacity(jobs.len());
     let ((), _missing) = with_runs(address, size, &runs, Reader::Object, |tiled| {
-        if check_on() {
+        if check_on() || repeats != Repeats::Off {
             hash = Some(hash_runs(tiled, &runs));
         }
-        for (resource, kind, host, layout, f, _) in jobs {
+        for (resource, kind, host, layout, f, _, first) in jobs {
+            let key = resource as usize;
+            // What this upload is made from, for the repeat test and, once
+            // queued, for the next write-back's.
+            let now = hash.filter(|_| repeats != Repeats::Off).map(|h| Last::new(address, size, runs.clone(), first, h));
+            // Shadow mode, a would-be skip: the hash of what the last upload
+            // detiled, to compare with this one's.
+            let mut would: Option<Option<blake3::Hash>> = None;
+            if let Some(now) = &now {
+                // Decided under the objects' lock, where `Fed::last` is
+                // set together with each upload's push: the last upload
+                // queued into this host copy is the one compared with.
+                let (is_repeat, last_detiled) = with_objects(|o| {
+                    let last = o
+                        .fed
+                        .get(&key)
+                        .filter(|e| std::ptr::eq(e.host.as_ptr(), Arc::as_ptr(&host)))
+                        .and_then(|e| e.last.as_ref());
+                    let (fed_now, unkept) = (host.fed(), host.unkept());
+                    if fed_now && unkept && last.is_some_and(|l| l.same_source(now)) {
+                        add(VIDEO_REPEAT_UNKEPT, 1);
+                    }
+                    (repeat(last, now, fed_now, unkept), last.and_then(Last::detiled_hash))
+                });
+                if is_repeat && repeats == Repeats::On {
+                    // The host copy holds what this upload would put there
+                    // (or will, once the last upload into it runs): fed as
+                    // if uploaded, with no detile and no copy.
+                    add(VIDEO_REPEATS + kind, 1);
+                    add(VIDEO_REPEAT_BYTES + kind, f.total);
+                    REPEATED[0].fetch_add(1, Relaxed);
+                    REPEATED[1].fetch_add(f.total, Relaxed);
+                    fed.push((resource, host));
+                    continue;
+                }
+                if is_repeat {
+                    add(VIDEO_REPEAT_WOULD, 1);
+                    would = Some(last_detiled);
+                }
+            }
             // A host copy fed already that misses an event keeps the last
             // one's contents: counted apart.
             let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
                 add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
                 continue;
             };
-            if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, &f.parts) {
+            let shadow = repeats == Repeats::Shadow;
+            let Some(detiled) = detile_job(&layout, &tiled[..layout.size as usize], data, &f, shadow) else {
                 add(NOT_DETILED, 1);
                 if host.fed() {
                     add(EVENT_LOST, 1);
                 }
                 continue;
+            };
+            if let (Some(Some(before)), Some(detiled)) = (would, detiled)
+                && before != detiled
+            {
+                add(VIDEO_REPEAT_DIFFER, 1);
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(
+                        address = format_args!("{address:#x}"),
+                        size,
+                        "video repeat: same source bytes gave different detiled bytes (said once; counted): a skip \
+                         would not be safe"
+                    );
+                });
             }
             let copies = f
                 .parts
@@ -3737,9 +3995,26 @@ fn feed_made(
                 .collect();
             add(counts.textures + kind, 1);
             add(counts.bytes + kind, f.total);
-            // Queued before the host copy is said fed: a list that finds it
-            // fed is submitted after this upload's drain.
-            lock(&OBJECT_UPLOADS).push(ObjectUpload { host: host.clone(), buffer, copies });
+            if matches!(fill, Fill::Video { .. }) {
+                REPEATED[2].fetch_add(1, Relaxed);
+            }
+            let last = last_after(fill, now.map(|l| l.with_detiled(detiled)));
+            // The host copy's last upload is noted in the same lock section
+            // as its push (objects, then the queue; nothing takes them the
+            // other way round), so the repeat test above always compares
+            // with the upload queued last. A decision and its push are two
+            // lock sections: with two write-backs of one plane at once, a
+            // skip may fall between another thread's decision to upload and
+            // its push. The queue's last bytes are then still those of one
+            // of the two reads, an order the uploads alone allow too.
+            with_objects(|o| {
+                if let Some(e) = o.fed.get_mut(&key).filter(|e| std::ptr::eq(e.host.as_ptr(), Arc::as_ptr(&host))) {
+                    e.last = last;
+                }
+                // Queued before the host copy is said fed: a list that finds
+                // it fed is submitted after this upload's drain.
+                lock(&OBJECT_UPLOADS).push(ObjectUpload { host: host.clone(), buffer, copies });
+            });
             fed.push((resource, host));
         }
     });
@@ -3822,7 +4097,9 @@ fn stated(address: u64, fill: Fill, from: u32) {
 /// texture, and detiled into upload memory for every title texture there
 /// that has a host copy (the title's own object, and the textures placed
 /// views of its memory show); the copies go ahead of the next submission's
-/// lists ([`take_objects`]). No event is skipped as a repeat.
+/// lists ([`take_objects`]). With `LARP_VIDEO_REPEATS` on, a plane whose
+/// bytes repeat the last upload into a host copy is not uploaded into it
+/// again ([`repeat`]); the same set index alone decides nothing.
 pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32, planes: &[(u32, usize)]) {
     let _zone = larp_tracy::zone!("texture events: video planes written back");
     #[cfg(feature = "diagnostics")]
@@ -4526,7 +4803,18 @@ mod at {
     /// Of the slots made null at the end of a linger, those whose record
     /// names a mip handle the registry has a texture for (`super::nulled_naming`).
     pub(super) const NULLED_NAMING: usize = 169;
-    pub(super) const COUNTS: usize = 170;
+    /// Two each, as the video ones: video uploads skipped as repeats of the
+    /// last upload into their host copy ([`super::repeat`]), their bytes.
+    pub(super) const VIDEO_REPEATS: usize = 170;
+    pub(super) const VIDEO_REPEAT_BYTES: usize = 172;
+    /// Shadow mode: video uploads that would have been skipped; of them
+    /// those whose detiled bytes differ from the last upload's (must be 0).
+    pub(super) const VIDEO_REPEAT_WOULD: usize = 174;
+    pub(super) const VIDEO_REPEAT_DIFFER: usize = 175;
+    /// Repeats not skipped: the host copy may have been changed by another
+    /// writer (`crate::resource::HostTexture::unkept`).
+    pub(super) const VIDEO_REPEAT_UNKEPT: usize = 176;
+    pub(super) const COUNTS: usize = 177;
 }
 use at::*;
 
@@ -4752,7 +5040,9 @@ pub(crate) fn report(frames: f64) {
          texture at their address {:.2} (expected 0); textures at a plane not uploaded (no host copy yet, \
          no console layout, or written by the host): placed views' {:.2}, the title's objects' {:.2}; write-backs \
          that did nothing: no plane textures of its own (player+408) {:.2}, not playing (player+452) {:.2}, set \
-         index past the sets {:.2}",
+         index past the sets {:.2}; repeats skipped (LARP_VIDEO_REPEATS) {:.2}/{:.2} (placed views'/own, {:.2} MB), \
+         would skip (shadow) {:.2}, of them with different detiled bytes {:.2} (expected 0), repeats not skipped as \
+         the host copy may have another writer (pool, discard, alias copy) {:.2}",
         per(VIDEO_WRITEBACKS),
         per(VIDEO_SAME_SET),
         per(VIDEO_PLANES),
@@ -4767,6 +5057,12 @@ pub(crate) fn report(frames: f64) {
         per(VIDEO_SKIP_NO_TEXTURES),
         per(VIDEO_SKIP_NOT_PLAYING),
         per(VIDEO_SKIP_SET),
+        per(VIDEO_REPEATS),
+        per(VIDEO_REPEATS + 1),
+        mb(VIDEO_REPEAT_BYTES) + mb(VIDEO_REPEAT_BYTES + 1),
+        per(VIDEO_REPEAT_WOULD),
+        per(VIDEO_REPEAT_DIFFER),
+        per(VIDEO_REPEAT_UNKEPT),
     );
     let four = |i: usize| format!("{:.2}/{:.2}/{:.2}/{:.2}", per(i), per(i + 1), per(i + 2), per(i + 3));
     tracing::debug!(
@@ -5352,6 +5648,167 @@ mod slots_showing_batch_tests {
         let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
         assert_eq!(slots, vec![11, 12, 13]);
         assert!(collect_slots_showing(&[], &by_address).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod repeat_tests {
+    use super::{Fill, Last, Repeats, last_after, parse_repeats, repeat, repeats_text};
+
+    fn last(bytes: &[u8]) -> Last {
+        Last::new(0x1000, bytes.len(), vec![(0, bytes.len() as u64)], 0, blake3::hash(bytes))
+    }
+
+    const VIDEO: Fill = Fill::Video { plane: 0, set: 1 };
+
+    #[test]
+    fn only_the_same_source_into_a_fed_kept_copy_repeats() {
+        let same = last(b"plane X");
+        // The first write-back uploads.
+        assert!(!repeat(None, &same, true, false));
+        // The only case that skips.
+        assert!(repeat(Some(&same), &same, true, false));
+        // Any field apart: uploaded.
+        assert!(!repeat(Some(&same), &last(b"plane Y"), true, false));
+        assert!(!repeat(Some(&same), &Last { address: 0x2000, ..same.clone() }, true, false));
+        assert!(!repeat(Some(&same), &Last { size: same.size + 1, ..same.clone() }, true, false));
+        assert!(!repeat(Some(&same), &Last { runs: vec![(0, 3)], ..same.clone() }, true, false));
+        assert!(!repeat(Some(&same), &Last { first: 1, ..same.clone() }, true, false));
+        // Not fed, or a copy another writer may have changed (the pool, a
+        // discarding barrier, an alias copy): uploaded.
+        assert!(!repeat(Some(&same), &same, false, false));
+        assert!(!repeat(Some(&same), &same, true, true));
+    }
+
+    #[test]
+    fn the_detiled_hash_is_not_part_of_the_source() {
+        let a = last(b"plane X").with_detiled(Some(blake3::hash(b"one")));
+        let b = last(b"plane X").with_detiled(None);
+        assert!(a.same_source(&b));
+        assert!(repeat(Some(&a), &b, true, false));
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(a.detiled_hash(), Some(blake3::hash(b"one")));
+        #[cfg(not(feature = "diagnostics"))]
+        assert_eq!(a.detiled_hash(), None);
+    }
+
+    #[test]
+    fn only_a_video_upload_is_kept_as_the_last() {
+        let l = last(b"plane X");
+        assert!(last_after(VIDEO, Some(l.clone())).is_some_and(|k| k.same_source(&l)));
+        // The switch off, or no hash.
+        assert!(last_after(VIDEO, None).is_none());
+        // An Unmap (a lock's write too) or a making clears it.
+        assert!(last_after(Fill::Unmap, Some(l.clone())).is_none());
+        assert!(last_after(Fill::Made, Some(l)).is_none());
+    }
+
+    /// A host copy as the uploads leave it: the bytes it holds (none:
+    /// undefined), [`super::Fed::last`], and its flags.
+    #[derive(Default)]
+    struct HostCopy {
+        bytes: Option<&'static [u8]>,
+        last: Option<Last>,
+        fed: bool,
+        unkept: bool,
+    }
+
+    enum Step {
+        Video(&'static [u8]),
+        Unmap(&'static [u8]),
+        /// A barrier of the title's that discards the contents.
+        Discard,
+        /// A new host copy (made again, or the device made again).
+        Remade,
+    }
+
+    /// Steps applied with the repeat skip (`new`) and with every event
+    /// uploaded (`old`): whether the step's upload was skipped.
+    fn apply(new: &mut HostCopy, old: &mut Option<&'static [u8]>, step: &Step) -> bool {
+        match *step {
+            Step::Video(bytes) => {
+                *old = Some(bytes);
+                let now = last(bytes);
+                if repeat(new.last.as_ref(), &now, new.fed, new.unkept) {
+                    return true;
+                }
+                new.bytes = Some(bytes);
+                new.last = last_after(VIDEO, Some(now));
+                new.fed = true;
+            }
+            Step::Unmap(bytes) => {
+                *old = Some(bytes);
+                new.bytes = Some(bytes);
+                new.last = last_after(Fill::Unmap, Some(last(bytes)));
+                new.fed = true;
+            }
+            Step::Discard => {
+                *old = None;
+                new.bytes = None;
+                new.unkept = true;
+            }
+            Step::Remade => {
+                *old = None;
+                *new = HostCopy::default();
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn a_skipped_copy_holds_what_uploading_every_event_leaves() {
+        use Step::*;
+        const X: &[u8] = b"plane X";
+        const Z: &[u8] = b"plane Z";
+        let steps = [
+            (Video(X), false),
+            (Video(X), true),
+            (Unmap(Z), false),
+            (Video(X), false),
+            (Video(X), true),
+            (Remade, false),
+            (Video(X), false),
+            (Video(X), true),
+            // Undefined after the discard: the next write-back must upload,
+            // and the copy is never skipped again.
+            (Discard, false),
+            (Video(X), false),
+            (Video(X), false),
+        ];
+        let (mut new, mut old) = (HostCopy::default(), None);
+        for (i, (step, skipped)) in steps.iter().enumerate() {
+            assert_eq!(apply(&mut new, &mut old, step), *skipped, "step {i}");
+            assert_eq!(new.bytes, old, "step {i}");
+        }
+    }
+
+    #[test]
+    fn the_switch_reads_its_values() {
+        for diagnostics in [false, true] {
+            assert_eq!(parse_repeats(None, diagnostics), (Repeats::On, true));
+            for on in ["on", "ON", " 1 ", ""] {
+                assert_eq!(parse_repeats(Some(on), diagnostics), (Repeats::On, true), "{on:?}");
+            }
+            for off in ["0", "off", "Off"] {
+                assert_eq!(parse_repeats(Some(off), diagnostics), (Repeats::Off, true), "{off:?}");
+            }
+            assert_eq!(parse_repeats(Some("maybe"), diagnostics), (Repeats::On, false));
+        }
+        assert_eq!(parse_repeats(Some("shadow"), true), (Repeats::Shadow, true));
+        assert_eq!(parse_repeats(Some("shadow"), false), (Repeats::Off, false));
+    }
+
+    #[test]
+    fn the_summary_names_the_skips_and_starts_again() {
+        assert_eq!(repeats_text(3, 5 << 20, 1), "3 of 4 video plane uploads skipped, 5 MiB not uploaded");
+        assert_eq!(repeats_text(0, 0, 0), "0 of 0 video plane uploads skipped, 0 MiB not uploaded");
+        // No write-back runs in the unit tests: nothing else moves them.
+        use std::sync::atomic::Ordering::Relaxed;
+        super::REPEATED[0].store(2, Relaxed);
+        super::REPEATED[1].store(3 << 20, Relaxed);
+        super::REPEATED[2].store(6, Relaxed);
+        assert_eq!(super::video_repeats_line(), "2 of 8 video plane uploads skipped, 3 MiB not uploaded");
+        assert_eq!(super::video_repeats_line(), "0 of 0 video plane uploads skipped, 0 MiB not uploaded");
     }
 }
 

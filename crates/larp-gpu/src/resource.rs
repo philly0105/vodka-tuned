@@ -1140,6 +1140,14 @@ pub(crate) struct HostTexture {
     /// Its contents went up at one of the title's events (`crate::texevents`,
     /// the video write-back) since it was made.
     fed: std::sync::atomic::AtomicBool,
+    /// Its contents may differ from its last upload at an event by a writer
+    /// other than the texture events' uploads: it shares memory with other
+    /// host copies (the alias pool, `crate::poolheap`), a barrier of the
+    /// title's discarded them (`crate::barriers` `title_groups`), or a copy
+    /// was recorded into it (`crate::texture::alias`). Sticky. A video
+    /// write-back that repeats its last upload is never skipped for it
+    /// (`crate::texevents` `repeat`).
+    unkept: std::sync::atomic::AtomicBool,
     /// Diagnostics: a list recorded it in a write state since its last
     /// upload at a lock of a texture the host writes (`crate::texevents`
     /// `lock_written`; set in `HostList::uses`).
@@ -1564,7 +1572,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
         _ => 0,
     };
-    let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+    let Some((texture, casts, pooled)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
         r.host.refused.store(true, Relaxed);
         return None;
     };
@@ -1594,6 +1602,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     }
     let mut host = HostTexture::new(texture, layout);
     host.filled = fills(&r.desc);
+    // A member of the alias pool shares memory with the pool's other host
+    // copies: what it holds may change with no upload of ours.
+    if pooled {
+        host.note_unkept();
+    }
     if !casts.is_empty() {
         use crate::formatviews::{N, add};
         add(N::Made, 1);
@@ -1889,6 +1902,7 @@ impl HostTexture {
             flags: desc.Flags.0 as u32,
             filled: false,
             fed: std::sync::atomic::AtomicBool::new(false),
+            unkept: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             list_wrote: std::sync::atomic::AtomicBool::new(false),
             casts: Box::default(),
@@ -2027,6 +2041,18 @@ impl HostTexture {
     /// did before.
     pub(crate) fn feed(&self) -> bool {
         self.fed.swap(true, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether its contents may differ from its last upload by another
+    /// writer ([`HostTexture::unkept`]).
+    pub(crate) fn unkept(&self) -> bool {
+        self.unkept.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// A writer other than the texture events' uploads may change its
+    /// contents ([`HostTexture::unkept`]), from now on.
+    pub(crate) fn note_unkept(&self) {
+        self.unkept.store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Diagnostics: a list records it in a write state ([`HostTexture::list_wrote`]).
@@ -2240,14 +2266,15 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
 /// memory is the layer's own, placed in a heap in legacy state `state`.
 /// `at`: the address of a title's object at an address (0: none): one in
 /// the alias pool is placed in the pool's heap where its host copies share
-/// memory (`crate::poolheap`), else and otherwise committed.
+/// memory (`crate::poolheap`), else and otherwise committed. Also whether it
+/// was placed in the pool's heap.
 fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>, bool)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
     if desc.dimension == BUFFER {
@@ -2300,7 +2327,7 @@ fn host_texture(
         let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
         name(&texture, false);
         crate::host::note_texture(what, &texture);
-        return Some((texture, Box::default()));
+        return Some((texture, Box::default(), false));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
@@ -2436,7 +2463,7 @@ fn host_texture(
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
-            Some((t, casts.into_boxed_slice()))
+            Some((t, casts.into_boxed_slice(), pooled.get()))
         }
         made => {
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
@@ -3089,7 +3116,7 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _, _)| t)
 }
 
 /// Textures the title placed in its own memory and views without a
