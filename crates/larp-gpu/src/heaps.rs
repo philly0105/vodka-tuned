@@ -23,9 +23,13 @@
 //! title memory, which are read where nothing was written, stay committed
 //! (the fed graphics heap's is placed over a heap of its own, new and
 //! zeroed: `Host::uav_buffer_in_heap`). The one exception is a buffer
-//! object's copy of 1 MiB or less ([`Kind::Copies`]): its first send on the
-//! copy queue writes the title's bytes and copies zeros over the rest, ahead
-//! of any list that reads it (`crate::shadow`'s `OwnedSend::zeros`).
+//! object's copy of 1 MiB or less ([`Kind::Copies`]), whose view may be read
+//! before its first send lands and must read zeros then, as a committed
+//! buffer's would. So a piece of that kind comes back dirty, not free: it is
+//! zeroed on the copy queue through a buffer placed over it alone
+//! (`Host::zero_send`), and is free again only once the copy queue's fence
+//! has passed that fill and the buffer is gone ([`zero_finish`]). A piece
+//! taken there is zero, as a new heap's is.
 //!
 //! A piece may also be taken with no buffer in it ([`Tiles`]): the memory
 //! that tiles of a reserved buffer are mapped to, ray tracing's structure
@@ -44,7 +48,10 @@
 //! one's number is taken by the next heap made. Releasing is safe once every
 //! piece is free: a buffer's piece is given back when the host destroys the
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
-//! submission may use it.
+//! submission may use it. A heap of [`Kind::Copies`] whose pieces are all
+//! free or dirty goes too when another is empty: a new heap is zero, so
+//! letting dirty memory go costs less than zeroing it. One with a zero fill
+//! in the air stays until the fill has finished.
 //!
 //! **The lock.** `POOLS` protects the table of heaps and their free pieces.
 //! The driver call that makes a heap is made with no lock held; the heap is
@@ -54,7 +61,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -185,20 +192,233 @@ impl Kind {
 
 struct Heap {
     heap: ID3D12Heap,
-    /// Its size ([`heap_size_of`] its kind).
-    size: u64,
-    /// Free pieces: offset to length, none touching another.
-    free: BTreeMap<u64, u64>,
-    /// Their bytes.
-    free_bytes: u64,
+    /// Where its bytes are; its size is [`heap_size_of`] its kind.
+    runs: Runs,
     /// When a DEFAULT heap became completely free, cleared on reuse.
     empty_since: Option<u64>,
+    /// Of [`Kind::Copies`]: the buffers placed over its filling runs, by
+    /// offset ([`zero_sent`]), alive until their fill has finished.
+    temps: BTreeMap<u64, ID3D12Resource>,
 }
 
-impl Heap {
+impl AsRef<Runs> for Heap {
+    fn as_ref(&self) -> &Runs {
+        &self.runs
+    }
+}
+
+impl AsMut<Runs> for Heap {
+    fn as_mut(&mut self) -> &mut Runs {
+        &mut self.runs
+    }
+}
+
+/// Where a heap's bytes are. Each byte is in one of free, dirty or filling,
+/// or in a live piece (a buffer or [`Tiles`] holds it). Free bytes are cut
+/// for pieces; of [`Kind::Copies`] they are zero. Dirty ones were given back
+/// by a destroyed buffer and still hold its bytes. Filling ones are being
+/// zeroed: tagged with the copy queue's fence value behind their fill, 0
+/// while the fill is not sent yet. Free runs never touch one another, nor do
+/// dirty ones; a filling run keeps the bounds it was started with.
+#[derive(Debug)]
+struct Runs {
+    size: u64,
+    /// Offset to length.
+    free: BTreeMap<u64, u64>,
+    free_bytes: u64,
+    /// Offset to length.
+    dirty: BTreeMap<u64, u64>,
+    dirty_bytes: u64,
+    /// Offset to length and tag.
+    filling: BTreeMap<u64, (u64, u64)>,
+    filling_bytes: u64,
+}
+
+impl AsRef<Runs> for Runs {
+    fn as_ref(&self) -> &Runs {
+        self
+    }
+}
+
+impl AsMut<Runs> for Runs {
+    fn as_mut(&mut self) -> &mut Runs {
+        self
+    }
+}
+
+impl Runs {
+    /// A heap of `size` bytes, all free.
+    fn new(size: u64) -> Runs {
+        Runs {
+            size,
+            free: BTreeMap::from([(0, size)]),
+            free_bytes: size,
+            dirty: BTreeMap::new(),
+            dirty_bytes: 0,
+            filling: BTreeMap::new(),
+            filling_bytes: 0,
+        }
+    }
+
+    /// Whether a free run of `len` bytes is there.
+    fn fits(&self, len: u64) -> bool {
+        self.free.values().any(|&n| n >= len)
+    }
+
+    /// A piece of `len` bytes cut from the first free run that long.
+    fn cut(&mut self, len: u64) -> Option<u64> {
+        let (&at, &n) = self.free.iter().find(|&(_, &n)| n >= len)?;
+        self.free.remove(&at);
+        if n > len {
+            self.free.insert(at + len, n - len);
+        }
+        self.free_bytes -= len;
+        Some(at)
+    }
+
+    /// `[at, at + len)` free, joined with the free runs beside it.
+    fn join(&mut self, at: u64, len: u64) {
+        self.free_bytes += len;
+        merge(&mut self.free, at, len);
+    }
+
+    /// `[at, at + len)` dirty, joined with the dirty runs beside it only:
+    /// never with a free run, which must stay zero.
+    fn back(&mut self, at: u64, len: u64) {
+        self.dirty_bytes += len;
+        merge(&mut self.dirty, at, len);
+    }
+
+    /// Dirty runs moved to filling, untagged, in address order: at most
+    /// `max_runs` of them and `max_bytes`. A run longer than the bytes left
+    /// is cut on a [`STEP`] (where a buffer can be placed), its rest left
+    /// dirty for the next start.
+    fn start(&mut self, max_runs: usize, max_bytes: u64) -> Vec<(u64, u64)> {
+        let mut started = Vec::new();
+        let mut left = max_bytes;
+        while started.len() < max_runs {
+            let Some((&at, &n)) = self.dirty.iter().next() else { break };
+            let len = if n <= left { n } else { left - left % STEP };
+            if len == 0 {
+                break;
+            }
+            self.dirty.remove(&at);
+            if len < n {
+                self.dirty.insert(at + len, n - len);
+            }
+            self.dirty_bytes -= len;
+            self.filling.insert(at, (len, 0));
+            self.filling_bytes += len;
+            left -= len;
+            started.push((at, len));
+        }
+        started
+    }
+
+    /// The filling run at `at` tagged with the fence value `tag` behind its fill.
+    fn tag(&mut self, at: u64, tag: u64) {
+        debug_assert!(tag != 0 && self.filling.contains_key(&at));
+        if let Some(run) = self.filling.get_mut(&at) {
+            run.1 = tag;
+        }
+    }
+
+    /// The filling run at `at`, its fill not sent, dirty again.
+    fn unstart(&mut self, at: u64) {
+        if let Some((len, tag)) = self.filling.remove(&at) {
+            debug_assert_eq!(tag, 0);
+            self.filling_bytes -= len;
+            self.back(at, len);
+        }
+    }
+
+    /// The filling runs whose fill has finished, the copy queue's fence
+    /// being at `completed`: tagged, at or below it. An untagged one never.
+    fn done(&self, completed: u64) -> Vec<(u64, u64)> {
+        self.filling
+            .iter()
+            .filter(|&(_, &(_, tag))| tag != 0 && tag <= completed)
+            .map(|(&at, &(len, _))| (at, len))
+            .collect()
+    }
+
+    /// The filling run at `at` free ([`Runs::join`]); its length.
+    fn finish(&mut self, at: u64) -> u64 {
+        let Some((len, _)) = self.filling.remove(&at) else { return 0 };
+        self.filling_bytes -= len;
+        self.join(at, len);
+        len
+    }
+
+    /// Every byte free.
     fn empty(&self) -> bool {
         self.free_bytes == self.size
     }
+
+    /// No live piece, no fill in the air, and some bytes dirty: a heap
+    /// that is worth less than a new one.
+    fn dead(&self) -> bool {
+        self.free_bytes + self.dirty_bytes == self.size && self.filling_bytes == 0 && self.dirty_bytes > 0
+    }
+
+    /// The bytes live pieces hold.
+    fn live(&self) -> u64 {
+        self.size - self.free_bytes - self.dirty_bytes - self.filling_bytes
+    }
+}
+
+/// `[at, at + len)` into `runs`, joined with the runs it touches.
+fn merge(runs: &mut BTreeMap<u64, u64>, mut at: u64, mut len: u64) {
+    if let Some((&before, &n)) = runs.range(..at).next_back()
+        && before + n == at
+    {
+        runs.remove(&before);
+        at = before;
+        len += n;
+    }
+    if let Some(&n) = runs.get(&(at + len)) {
+        runs.remove(&(at + len));
+        len += n;
+    }
+    runs.insert(at, len);
+}
+
+/// The heaps of a pool to release now that heap `changed`'s runs have
+/// changed (module comment, "Heaps go back"). A heap with a fill in the air
+/// stays: its buffer lies in it. An empty one goes if another is empty, and
+/// otherwise stays as the spare, and then every dead heap goes. A dead one
+/// goes if another is empty, its dirty runs never zeroed. Kinds other than
+/// [`Kind::Copies`] have no dirty runs, so for them only the first rule is
+/// ever met, as before.
+fn let_go<H: AsRef<Runs>>(heaps: &[Option<H>], changed: usize) -> Vec<usize> {
+    let Some(Some(h)) = heaps.get(changed) else { return Vec::new() };
+    let h = h.as_ref();
+    if h.filling_bytes > 0 {
+        return Vec::new();
+    }
+    let other_empty =
+        || heaps.iter().enumerate().any(|(i, o)| i != changed && o.as_ref().is_some_and(|o| o.as_ref().empty()));
+    if h.empty() {
+        if other_empty() {
+            return vec![changed];
+        }
+        return heaps
+            .iter()
+            .enumerate()
+            .filter(|(i, o)| *i != changed && o.as_ref().is_some_and(|o| o.as_ref().dead()))
+            .map(|(i, _)| i)
+            .collect();
+    }
+    if h.dead() && other_empty() {
+        return vec![changed];
+    }
+    Vec::new()
+}
+
+/// [`let_go`]'s heaps, taken out of `pool`, to be released once the lock is
+/// let go.
+fn release_rule(pool: &mut Pool, changed: usize) -> Vec<Heap> {
+    let_go(&pool.heaps, changed).into_iter().filter_map(|i| pool.heaps[i].take()).collect()
 }
 
 #[derive(Default)]
@@ -223,6 +443,15 @@ static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Zero fills of [`Kind::Copies`] since the start: runs sent, runs
+/// finished, bytes zeroed, runs left dirty because their buffer could not be
+/// placed, and dirty bytes let go with their heap unzeroed.
+static ZEROS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Some heap of [`Kind::Copies`] may have dirty or filling runs: set when a
+/// piece comes back, recomputed under the lock by [`zero_finish`].
+static ZERO_WORK: AtomicBool = AtomicBool::new(false);
 
 fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
@@ -252,18 +481,13 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             .enumerate()
             .filter_map(|(i, h)| {
                 let h = h.as_ref()?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-                Some((h.free_bytes, i, at, n))
+                h.runs.fits(len).then_some((h.runs.free_bytes, i))
             })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
+            .min_by_key(|&(free, _)| free);
+        if let Some((_, i)) = fullest
             && let Some(h) = pool.heaps[i].as_mut()
+            && let Some(at) = h.runs.cut(len)
         {
-            h.free.remove(&at);
-            if n > len {
-                h.free.insert(at + len, n - len);
-            }
-            h.free_bytes -= len;
             h.empty_since = None;
             return Some((h.heap.clone(), i, at));
         }
@@ -305,11 +529,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::made::at("heap of placed buffers", size);
     crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::host::name(&heap, || "a heap of placed buffers".into());
-    let mut free = BTreeMap::new();
-    if size > len {
-        free.insert(len, size - len);
-    }
-    let made = Heap { heap: heap.clone(), size, free, free_bytes: size - len, empty_since: None };
+    let mut runs = Runs::new(size);
+    let first = runs.cut(len);
+    debug_assert_eq!(first, Some(0));
+    let made = Heap { heap: heap.clone(), runs, empty_since: None, temps: BTreeMap::new() };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -325,59 +548,194 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     Some((heap, number, 0))
 }
 
-/// Gives a placed buffer's piece back ([`put_back`]), counted.
+/// Whether a piece of `kind` a buffer gives back is dirty, not free: only
+/// [`Kind::Copies`] keeps its free bytes zero (module comment).
+fn comes_back_dirty(kind: Kind) -> bool {
+    kind == Kind::Copies
+}
+
+/// Gives a placed buffer's piece back, counted: dirty where
+/// [`comes_back_dirty`] says so ([`returned`]), else free ([`put_back`]).
 fn give(kind: Kind, heap: usize, at: u64, len: u64) {
-    put_back(kind, heap, at, len);
+    if comes_back_dirty(kind) {
+        returned(heap, at, len);
+    } else {
+        put_back(kind, heap, at, len);
+    }
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
-fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
+fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
-        h.free_bytes += len;
-        if let Some((&before, &n)) = h.free.range(..at).next_back()
-            && before + n == at
-        {
-            h.free.remove(&before);
-            at = before;
-            len += n;
-        }
-        if let Some(&n) = h.free.get(&(at + len)) {
-            h.free.remove(&(at + len));
-            len += n;
-        }
-        h.free.insert(at, len);
-        if !h.empty() {
-            return;
-        }
+        h.runs.join(at, len);
         // Only the card's frame heaps are aged for the trim under pressure
         // (`trim_idle_card_spare`): the other kinds, buffer objects' copies
         // among them, keep their one empty spare (16 MiB for those) for the
         // whole run.
-        if kind == Kind::Card {
+        if kind == Kind::Card && h.runs.empty() {
             h.empty_since = Some(crate::host::now_ms());
         }
-        if pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty)) {
-            pool.heaps[heap].take()
-        } else {
-            None
-        }
+        release_rule(pool, heap)
     };
     // Dropped outside the lock: the host's release of the heap.
-    release(kind, released);
+    for h in released {
+        release(kind, Some(h));
+    }
+}
+
+/// A piece of [`Kind::Copies`] back from the buffer the host destroyed:
+/// dirty until a zero fill has passed over it ([`zero_start`]). Only the
+/// table changes here, as in [`put_back`]: this runs on whichever thread
+/// lets the buffer go, under whatever locks it holds, so nothing is made
+/// and no fence is read.
+fn returned(heap: usize, at: u64, len: u64) {
+    let released = {
+        let mut pools = pools();
+        let pool = &mut pools[Kind::Copies as usize];
+        let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
+        h.runs.back(at, len);
+        ZERO_WORK.store(true, Ordering::Relaxed);
+        release_rule(pool, heap)
+    };
+    for h in released {
+        release(Kind::Copies, Some(h));
+    }
 }
 
 fn release(kind: Kind, released: Option<Heap>) {
     if let Some(h) = released {
-        crate::hostmem::heap_of_pieces_gone(kind.place(), h.size);
+        debug_assert!(h.runs.filling_bytes == 0 && h.temps.is_empty());
+        crate::hostmem::heap_of_pieces_gone(kind.place(), h.runs.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
+        ZEROS[4].fetch_add(h.runs.dirty_bytes, Ordering::Relaxed);
         drop(h);
     }
+}
+
+/// Whether [`zero_finish`] and [`zero_start`] may find work.
+pub(crate) fn zero_work() -> bool {
+    ZERO_WORK.load(Ordering::Relaxed)
+}
+
+/// Dirty runs of [`Kind::Copies`] moved to filling, for the caller to zero
+/// on the copy queue (`Host::zero_send`): at most `max_runs` of them and
+/// `max_bytes`, from heaps with live pieces first (whose memory is in use
+/// and will be cut again) and dead heaps last (which may yet be released
+/// with no fill at all). Each as its heap's number, the heap, the offset and
+/// the length. The caller hands every one back to [`zero_sent`]; until then
+/// the heap is not released ([`let_go`]), so its number stays its own.
+pub(crate) fn zero_start(max_runs: usize, max_bytes: u64) -> Vec<(usize, ID3D12Heap, u64, u64)> {
+    let mut pools = pools();
+    let pool = &mut pools[Kind::Copies as usize];
+    start_across(&mut pool.heaps, max_runs, max_bytes)
+        .into_iter()
+        .filter_map(|(i, at, len)| Some((i, pool.heaps[i].as_ref()?.heap.clone(), at, len)))
+        .collect()
+}
+
+/// [`zero_start`]'s choice over a pool's heaps: dirty runs moved to filling
+/// ([`Runs::start`]) within the caps across all heaps, heaps with live
+/// pieces first and dead heaps last; each as its heap's number, the offset
+/// and the length.
+fn start_across<H: AsMut<Runs>>(heaps: &mut [Option<H>], max_runs: usize, max_bytes: u64) -> Vec<(usize, u64, u64)> {
+    let mut order: Vec<usize> =
+        (0..heaps.len()).filter(|&i| heaps[i].as_mut().is_some_and(|h| h.as_mut().dirty_bytes > 0)).collect();
+    order.sort_by_key(|&i| {
+        heaps[i].as_mut().map_or(2, |h| {
+            let r = h.as_mut();
+            if r.live() > 0 { 0 } else { 1 + usize::from(r.dead()) }
+        })
+    });
+    let mut started = Vec::new();
+    let mut bytes = 0;
+    for i in order {
+        if started.len() >= max_runs || bytes >= max_bytes {
+            break;
+        }
+        let Some(h) = heaps[i].as_mut() else { continue };
+        for (at, len) in h.as_mut().start(max_runs - started.len(), max_bytes - bytes) {
+            bytes += len;
+            started.push((i, at, len));
+        }
+    }
+    started
+}
+
+/// [`zero_start`]'s runs, each with the buffer placed over it whose fill
+/// was sent, the copy queue's fence to reach `tag` behind it; or with none,
+/// where no buffer could be placed: dirty again, for a later submission.
+pub(crate) fn zero_sent(sent: &[(usize, u64, Option<ID3D12Resource>)], tag: u64) {
+    let mut pools = pools();
+    let pool = &mut pools[Kind::Copies as usize];
+    for (heap, at, temp) in sent {
+        let Some(Some(h)) = pool.heaps.get_mut(*heap) else {
+            debug_assert!(false, "a heap released with a fill started");
+            continue;
+        };
+        match temp {
+            Some(temp) => {
+                h.runs.tag(*at, tag);
+                h.temps.insert(*at, temp.clone());
+                ZEROS[0].fetch_add(1, Ordering::Relaxed);
+            }
+            None => {
+                h.runs.unstart(*at);
+                ZEROS[3].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// The fills the copy queue has finished, its fence at `completed`: their
+/// runs free again, and the heaps that leaves to go by the rule
+/// ([`let_go`]).
+pub(crate) fn zero_finish(completed: u64) {
+    let mut temps = Vec::new();
+    let mut done = Vec::new();
+    {
+        let mut pools = pools();
+        for (i, h) in pools[Kind::Copies as usize].heaps.iter_mut().enumerate() {
+            let Some(h) = h else { continue };
+            for (at, _) in h.runs.done(completed) {
+                temps.extend(h.temps.remove(&at));
+                done.push((i, at));
+            }
+        }
+    }
+    // The buffers go before their runs are free, with no lock held (the
+    // host's release): once a run is free a piece of it may be cut and a
+    // buffer placed there, which must overlap no buffer still alive. The
+    // runs stay filling meanwhile, so their heaps stay.
+    drop(temps);
+    let released = {
+        let mut pools = pools();
+        let pool = &mut pools[Kind::Copies as usize];
+        let mut released = Vec::new();
+        for (i, at) in done {
+            let Some(Some(h)) = pool.heaps.get_mut(i) else { continue };
+            let len = h.runs.finish(at);
+            ZEROS[1].fetch_add(1, Ordering::Relaxed);
+            ZEROS[2].fetch_add(len, Ordering::Relaxed);
+            released.extend(release_rule(pool, i));
+        }
+        let work = pool.heaps.iter().flatten().any(|h| h.runs.dirty_bytes > 0 || h.runs.filling_bytes > 0);
+        ZERO_WORK.store(work, Ordering::Relaxed);
+        released
+    };
+    for h in released {
+        release(Kind::Copies, Some(h));
+    }
+}
+
+/// For the card's memory summary (`crate::cardmem`): [`ZEROS`].
+pub(crate) fn zero_counts() -> [u64; 5] {
+    std::array::from_fn(|i| ZEROS[i].load(Ordering::Relaxed))
 }
 
 fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
@@ -473,6 +831,325 @@ mod tests {
         // Whatever the card: the smaller card heap holds the largest buffer too.
         assert!(MOST <= SMALL_CARD_HEAP && MOST <= HEAP);
     }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Unit {
+        Free,
+        Live,
+        Dirty,
+        Filling,
+    }
+
+    /// `runs` against the state of each of its 64 KiB units: every byte in
+    /// one state, the totals summing to the size, free and dirty runs never
+    /// touching runs of their own state.
+    fn check(runs: &Runs, units: &[Unit]) {
+        let mut seen: Vec<Option<Unit>> = vec![None; units.len()];
+        let mut mark = |at: u64, len: u64, state: Unit| {
+            assert!(len != 0 && at % STEP == 0 && len % STEP == 0);
+            for u in at / STEP..(at + len) / STEP {
+                assert!(seen[u as usize].replace(state).is_none(), "unit {u} in two runs");
+            }
+        };
+        for (&at, &len) in &runs.free {
+            mark(at, len, Unit::Free);
+        }
+        for (&at, &len) in &runs.dirty {
+            mark(at, len, Unit::Dirty);
+        }
+        for (&at, &(len, _)) in &runs.filling {
+            mark(at, len, Unit::Filling);
+        }
+        for (u, (s, &want)) in seen.iter().zip(units).enumerate() {
+            assert_eq!(s.unwrap_or(Unit::Live), want, "unit {u}");
+        }
+        let bytes = |state| units.iter().filter(|&&s| s == state).count() as u64 * STEP;
+        assert_eq!(runs.free_bytes, bytes(Unit::Free));
+        assert_eq!(runs.dirty_bytes, bytes(Unit::Dirty));
+        assert_eq!(runs.filling_bytes, bytes(Unit::Filling));
+        assert_eq!(runs.live(), bytes(Unit::Live));
+        assert_eq!(runs.free_bytes + runs.dirty_bytes + runs.filling_bytes + runs.live(), runs.size);
+        for map in [&runs.free, &runs.dirty] {
+            for ((&a, &n), (&b, _)) in map.iter().zip(map.iter().skip(1)) {
+                assert!(a + n < b, "runs at {a} and {b} touch");
+            }
+        }
+    }
+
+    fn set(units: &mut [Unit], at: u64, len: u64, from: Unit, to: Unit) {
+        for u in at / STEP..(at + len) / STEP {
+            assert_eq!(units[u as usize], from, "unit {u}");
+            units[u as usize] = to;
+        }
+    }
+
+    /// Random takes, give-backs, fills started, sent, failed and finished on
+    /// one heap: a cut never returns a byte that is not free, so never one
+    /// dirty or being zeroed.
+    #[test]
+    fn pieces_are_never_handed_out_dirty_or_filling() {
+        const SIZE: u64 = 16 << 20;
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let mut runs = Runs::new(SIZE);
+        let mut units = vec![Unit::Free; (SIZE / STEP) as usize];
+        let mut live: Vec<(u64, u64)> = Vec::new();
+        // (at, len, tag)
+        let mut filling: Vec<(u64, u64, u64)> = Vec::new();
+        let (mut tags, mut completed) = (0u64, 0u64);
+        let mut cuts = 0;
+        for _ in 0..10_000 {
+            match next(6) {
+                0 | 1 => {
+                    let len = (1 + next(16)) * STEP;
+                    match runs.cut(len) {
+                        Some(at) => {
+                            set(&mut units, at, len, Unit::Free, Unit::Live);
+                            live.push((at, len));
+                            cuts += 1;
+                        }
+                        None => assert!(runs.free.values().all(|&n| n < len)),
+                    }
+                }
+                2 if !live.is_empty() => {
+                    let (at, len) = live.swap_remove(next(live.len() as u64) as usize);
+                    runs.back(at, len);
+                    set(&mut units, at, len, Unit::Live, Unit::Dirty);
+                }
+                3 => {
+                    let started = runs.start(8, 4 << 20);
+                    assert!(started.len() <= 8 && started.iter().map(|r| r.1).sum::<u64>() <= 4 << 20);
+                    for (at, len) in started {
+                        set(&mut units, at, len, Unit::Dirty, Unit::Filling);
+                        filling.push((at, len, 0));
+                    }
+                }
+                4 => {
+                    // Send or fail one not sent yet.
+                    if let Some(i) = filling.iter().position(|f| f.2 == 0) {
+                        if next(4) == 0 {
+                            let (at, len, _) = filling.swap_remove(i);
+                            runs.unstart(at);
+                            set(&mut units, at, len, Unit::Filling, Unit::Dirty);
+                        } else {
+                            tags += 1;
+                            runs.tag(filling[i].0, tags);
+                            filling[i].2 = tags;
+                        }
+                    }
+                }
+                _ => {
+                    completed = (completed + next(3)).min(tags);
+                    let done = runs.done(completed);
+                    for &(at, len) in &done {
+                        let i = filling.iter().position(|f| f.0 == at).expect("a run the test started");
+                        let (_, flen, tag) = filling.swap_remove(i);
+                        assert!(tag != 0 && tag <= completed && flen == len);
+                        assert_eq!(runs.finish(at), len);
+                        set(&mut units, at, len, Unit::Filling, Unit::Free);
+                    }
+                    assert!(filling.iter().all(|f| f.2 == 0 || f.2 > completed));
+                }
+            }
+            check(&runs, &units);
+        }
+        assert!(cuts > 500, "the walk cut too little: {cuts}");
+    }
+
+    #[test]
+    fn fills_finish_only_behind_their_fence() {
+        let mut runs = Runs::new(16 << 20);
+        let a = runs.cut(STEP).unwrap();
+        let _gap = runs.cut(STEP).unwrap();
+        let b = runs.cut(2 * STEP).unwrap();
+        runs.back(a, STEP);
+        runs.back(b, 2 * STEP);
+        assert_eq!(runs.start(8, 4 << 20), [(a, STEP), (b, 2 * STEP)]);
+        // Not sent: never done, whatever the fence.
+        assert!(runs.done(u64::MAX).is_empty());
+        runs.tag(a, 5);
+        assert!(runs.done(4).is_empty());
+        assert_eq!(runs.done(5), [(a, STEP)]);
+        // Not sent after all: dirty again, and never cut.
+        runs.unstart(b);
+        assert_eq!(runs.dirty.get(&b), Some(&(2 * STEP)));
+        assert_eq!(runs.filling_bytes, STEP);
+        assert!(runs.done(u64::MAX) == [(a, STEP)]);
+        let free = runs.free_bytes;
+        while let Some(at) = runs.cut(STEP) {
+            assert!(at >= b + 2 * STEP, "cut {at} from a run not free");
+        }
+        assert_eq!(runs.free_bytes, 0);
+        assert!(free > 0);
+        // Every tagged fill is done once the fence is past all (a removed device).
+        let (rest, _) = runs.start(1, STEP)[0];
+        runs.tag(rest, 7);
+        assert_eq!(runs.done(u64::MAX).len(), 2);
+        assert_eq!(runs.finish(a), STEP);
+        assert_eq!(runs.cut(STEP), Some(a));
+    }
+
+    #[test]
+    fn zero_fills_keep_to_the_caps() {
+        const MIB: u64 = 1 << 20;
+        let mut runs = Runs::new(16 << 20);
+        // 20 dirty runs, a live 64 KiB between each: 2 MiB, 3 MiB, then 18 of 64 KiB.
+        let mut given = Vec::new();
+        for (i, len) in [2 * MIB, 3 * MIB].into_iter().chain([STEP; 18]).enumerate() {
+            let at = runs.cut(len).unwrap();
+            runs.cut(STEP).unwrap();
+            given.push((i, at, len));
+        }
+        for &(_, at, len) in &given {
+            runs.back(at, len);
+        }
+        assert_eq!(runs.dirty.len(), 20);
+        let dirty = runs.dirty_bytes;
+        let first = runs.start(8, 4 * MIB);
+        // The 2 MiB, then 2 MiB of the 3 MiB, cut on a 64 KiB line.
+        assert_eq!(first, [(given[0].1, 2 * MIB), (given[1].1, 2 * MIB)]);
+        assert_eq!(runs.dirty_bytes, dirty - 4 * MIB);
+        assert_eq!(runs.dirty.get(&(given[1].1 + 2 * MIB)), Some(&MIB));
+        // Then the rest, eight runs at a time.
+        let second = runs.start(8, 4 * MIB);
+        assert_eq!(second.len(), 8);
+        assert_eq!(second[0], (given[1].1 + 2 * MIB, MIB));
+        assert_eq!(second.iter().map(|r| r.1).sum::<u64>(), MIB + 7 * STEP);
+        assert_eq!(runs.start(8, 4 * MIB).len(), 8);
+        assert_eq!(runs.start(8, 4 * MIB).len(), 3);
+        assert!(runs.start(8, 4 * MIB).is_empty());
+        assert_eq!(runs.dirty_bytes, 0);
+        assert_eq!(runs.filling_bytes, dirty);
+        // A budget under a step starts nothing.
+        let mut other = Runs::new(16 << 20);
+        let at = other.cut(MIB).unwrap();
+        other.back(at, MIB);
+        assert!(other.start(8, STEP - 1).is_empty());
+        assert!(other.start(0, 4 * MIB).is_empty());
+    }
+
+    #[test]
+    fn dirty_runs_merge_only_with_dirty() {
+        let mut runs = Runs::new(16 << 20);
+        let a = runs.cut(STEP).unwrap();
+        let b = runs.cut(STEP).unwrap();
+        let c = runs.cut(STEP).unwrap();
+        // c back next to the free rest of the heap: dirty, not joined.
+        runs.back(c, STEP);
+        assert_eq!(runs.dirty.get(&c), Some(&STEP));
+        assert_eq!(runs.free.get(&(c + STEP)), Some(&((16 << 20) - 3 * STEP)));
+        // Adjacent backs merge.
+        runs.back(b, STEP);
+        assert_eq!(runs.dirty.len(), 1);
+        assert_eq!(runs.dirty.get(&b), Some(&(2 * STEP)));
+        // A join beside a dirty run leaves it alone.
+        runs.join(a, STEP);
+        assert_eq!(runs.free.get(&a), Some(&STEP));
+        assert_eq!(runs.dirty.get(&b), Some(&(2 * STEP)));
+        assert_eq!(runs.free.len(), 2);
+        assert_eq!(runs.free_bytes + runs.dirty_bytes, 16 << 20);
+    }
+
+    #[test]
+    fn release_rule() {
+        const SIZE: u64 = 16 << 20;
+        let empty = || Runs::new(SIZE);
+        let live = || {
+            let mut r = Runs::new(SIZE);
+            r.cut(STEP).unwrap();
+            r
+        };
+        let dead = || {
+            let mut r = Runs::new(SIZE);
+            let at = r.cut(STEP).unwrap();
+            r.back(at, STEP);
+            r
+        };
+        let filling = |tag| {
+            let mut r = dead();
+            let (at, _) = r.start(1, SIZE)[0];
+            if tag != 0 {
+                r.tag(at, tag);
+            }
+            r
+        };
+        assert!(empty().empty() && !empty().dead());
+        assert!(dead().dead() && !live().dead() && !filling(3).dead());
+        // A heap with a live piece never goes.
+        assert!(let_go(&[Some(live()), Some(empty())], 0).is_empty());
+        // Nor one with a fill in the air, sent or not.
+        assert!(let_go(&[Some(filling(3)), Some(empty())], 0).is_empty());
+        assert!(let_go(&[Some(filling(0)), Some(empty())], 0).is_empty());
+        // A dead one goes only when another is empty.
+        assert!(let_go(&[Some(dead()), Some(live())], 0).is_empty());
+        assert!(let_go(&[Some(dead()), None, Some(dead())], 0).is_empty());
+        assert_eq!(let_go(&[Some(dead()), Some(empty())], 0), [0]);
+        // An empty one with another empty goes; alone it stays as the spare, and the
+        // dead heaps go, but not one with a fill in the air.
+        assert_eq!(let_go(&[Some(empty()), Some(empty())], 0), [0]);
+        assert_eq!(let_go(&[Some(empty()), Some(live())], 0), Vec::<usize>::new());
+        assert_eq!(
+            let_go(&[Some(dead()), Some(empty()), Some(live()), Some(dead()), Some(filling(2)), None], 1),
+            [0, 3]
+        );
+        // A heap released or out of range: nothing.
+        assert!(let_go(&[None, Some(empty())], 0).is_empty());
+        assert!(let_go::<Runs>(&[], 3).is_empty());
+    }
+
+    /// Only buffer objects' copies come back dirty: were they put back free,
+    /// a piece taken again would hold its last buffer's bytes.
+    #[test]
+    fn only_copies_come_back_dirty() {
+        let kinds = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTilesFixed, Kind::Copies];
+        assert_eq!(kinds.len(), KINDS);
+        for kind in kinds {
+            assert_eq!(comes_back_dirty(kind), kind == Kind::Copies, "kind {}", kind as usize);
+        }
+    }
+
+    /// Fills across heaps keep to the caps together, heaps with live pieces
+    /// first and dead heaps last.
+    #[test]
+    fn fills_across_heaps_keep_to_the_caps_live_heaps_first() {
+        const MIB: u64 = 1 << 20;
+        let heaps = || {
+            // Dead: 2 MiB dirty, nothing live.
+            let mut dead = Runs::new(16 << 20);
+            let at = dead.cut(2 * MIB).unwrap();
+            dead.back(at, 2 * MIB);
+            // Live: 64 KiB live, then 3 MiB dirty.
+            let mut live = Runs::new(16 << 20);
+            live.cut(STEP).unwrap();
+            let at = live.cut(3 * MIB).unwrap();
+            live.back(at, 3 * MIB);
+            // Neither: 64 KiB filling, 64 KiB dirty, nothing live.
+            let mut neither = Runs::new(16 << 20);
+            let a = neither.cut(STEP).unwrap();
+            let b = neither.cut(STEP).unwrap();
+            neither.back(a, STEP);
+            assert_eq!(neither.start(1, STEP), [(a, STEP)]);
+            neither.back(b, STEP);
+            assert!(dead.dead() && live.live() > 0 && neither.live() == 0 && !neither.dead());
+            vec![Some(dead), None, Some(live), Some(neither)]
+        };
+        let mut h = heaps();
+        let started = start_across(&mut h, 8, 4 * MIB);
+        // The live heap's 3 MiB, the other's 64 KiB, then what the bytes leave of the dead one's.
+        assert_eq!(started, [(2, STEP, 3 * MIB), (3, STEP, STEP), (0, 0, MIB - STEP)]);
+        assert_eq!(started.iter().map(|r| r.2).sum::<u64>(), 4 * MIB);
+        let dead = h[0].as_ref().unwrap();
+        assert_eq!((dead.dirty_bytes, dead.filling_bytes), (MIB + STEP, MIB - STEP));
+        // The runs cap holds across heaps too: the dead heap waits.
+        let mut h = heaps();
+        assert_eq!(start_across(&mut h, 2, 16 * MIB), [(2, STEP, 3 * MIB), (3, STEP, STEP)]);
+        assert_eq!(h[0].as_ref().unwrap().dirty_bytes, 2 * MIB);
+        assert!(start_across(&mut h, 0, 16 * MIB).is_empty());
+        assert!(start_across::<Runs>(&mut [], 8, 4 * MIB).is_empty());
+    }
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
@@ -540,7 +1217,8 @@ impl Piece {
 /// A buffer of `size` bytes of `kind` for `pool`, placed in a heap of ours,
 /// starting in `state` with `flags`; `None` where it is too large for one
 /// or no heap can be made (the caller makes a committed one, as before).
-/// Its bytes are not zeroed.
+/// Its bytes are not zeroed, except for [`Kind::Copies`], whose pieces are
+/// zero when taken (module comment).
 #[track_caller]
 pub(crate) fn buffer(
     device: &ID3D12Device,
@@ -570,7 +1248,8 @@ pub(crate) fn buffer(
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
     let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
     let Some(buffer) = placed.as_ref().ok().and(made) else {
-        give(kind, number, at, len);
+        // Free again, not dirty: nothing was placed there, so nothing wrote it.
+        put_back(kind, number, at, len);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
@@ -658,6 +1337,9 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
         return None;
     }
     let kind = fixed_kind(kind, pool, len);
+    // A [`Tiles`] is put back free ([`put_back`]): never one of the kind
+    // whose free bytes must be zero.
+    debug_assert!(kind != Kind::Copies);
     if len > most_of(kind) {
         return None;
     }
@@ -693,12 +1375,11 @@ pub(crate) fn counts() -> [u64; 5] {
 }
 
 /// For the card's memory summary (`crate::cardmem`): the heaps of `kind`
-/// held, their bytes and the bytes free in them.
-pub(crate) fn kind_bytes(kind: Kind) -> (u64, u64, u64) {
+/// held, their bytes, and the bytes free, dirty and filling in them.
+pub(crate) fn kind_bytes(kind: Kind) -> (u64, u64, u64, u64, u64) {
     let pools = pools();
-    pools[kind as usize]
-        .heaps
-        .iter()
-        .flatten()
-        .fold((0, 0, 0), |(n, size, free), h| (n + 1, size + h.size, free + h.free_bytes))
+    pools[kind as usize].heaps.iter().flatten().fold((0, 0, 0, 0, 0), |(n, size, free, dirty, filling), h| {
+        let r = &h.runs;
+        (n + 1, size + r.size, free + r.free_bytes, dirty + r.dirty_bytes, filling + r.filling_bytes)
+    })
 }
