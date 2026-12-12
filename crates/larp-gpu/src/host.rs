@@ -1708,7 +1708,10 @@ const HITCH_ZERO_START: usize = 22;
 const HITCH_SENDS: usize = 23;
 // The driver's heap creations of `crate::heaps`, on any thread.
 pub(crate) const HITCH_HEAP_MADE: usize = 24;
-const HITCH_SLOTS: usize = HITCH_HEAP_MADE + 1;
+// Waits at `crate::heaps`' gate for a heap another take is making, on any
+// thread (a submitting thread's among them).
+pub(crate) const HITCH_HEAP_GATE: usize = 25;
+const HITCH_SLOTS: usize = HITCH_HEAP_GATE + 1;
 static HITCH_US: [std::sync::atomic::AtomicU64; HITCH_SLOTS] = [const { std::sync::atomic::AtomicU64::new(0) }; HITCH_SLOTS];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -14533,6 +14536,7 @@ impl Meter {
                     zero_start_ms = format_args!("{:.1}", h_us[HITCH_ZERO_START] as f64 / 1e3),
                     sends_ms = format_args!("{:.1}", h_us[HITCH_SENDS] as f64 / 1e3),
                     heap_made_ms = format_args!("{:.1}", h_us[HITCH_HEAP_MADE] as f64 / 1e3),
+                    heap_gate_ms = format_args!("{:.1}", h_us[HITCH_HEAP_GATE] as f64 / 1e3),
                     draws = frame_draws,
                     making = crate::pipeline::making(),
                     "hitch: frame interval exceeded threshold"

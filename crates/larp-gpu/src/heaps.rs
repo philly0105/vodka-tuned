@@ -57,10 +57,13 @@
 //! The driver call that makes a heap is made with no lock held; the heap is
 //! installed under the lock afterwards, its number looked for again there
 //! ([`take`]). A heap is released after the lock is let go ([`put_back`]).
+//! Takes of a kind short of room make one heap at a time, the others waiting
+//! on `MADE` with no lock held, for a bounded time ([`wait_turn`]).
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -128,6 +131,9 @@ pub(crate) enum Kind {
 
 /// How many [`Kind`]s there are.
 const KINDS: usize = 6;
+
+/// Every [`Kind`], by number.
+const ALL: [Kind; KINDS] = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTilesFixed, Kind::Copies];
 
 /// A heap's size on a card with under [`SMALL_CARD`] of its own memory. A
 /// heap goes back only when every piece of it is free, and the buffers a
@@ -425,20 +431,186 @@ fn release_rule(pool: &mut Pool, changed: usize) -> Vec<Heap> {
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
-    /// Said once: no more heaps of this kind can be made.
-    refused: bool,
+    flight: Flight,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
+/// A kind's heaps being made ([`take`]'s gate), under the pools' lock.
+#[derive(Debug, Default)]
+struct Flight {
+    /// A take is making the kind's next heap; others short of room wait.
+    making: bool,
+    /// Heaps made, by the gate's takes and past it, and refusals by the
+    /// gate's: a waiter that sees it change has seen progress.
+    made: u64,
+    /// Said once: no more heaps of this kind can be made.
+    refused: bool,
+}
+
+impl Flight {
+    const NONE: Flight = Flight { making: false, made: 0, refused: false };
+
+    /// The gate open, a heap counted made.
+    fn open(&mut self) {
+        self.making = false;
+        self.made += 1;
+    }
+}
+
+/// What holds the [`Flight`]s of a table of pools, by kind: `POOLS`, or a
+/// test's model.
+trait Flights {
+    fn flight(&mut self, kind: usize) -> &mut Flight;
+}
+
+impl Flights for [Pool; KINDS] {
+    fn flight(&mut self, kind: usize) -> &mut Flight {
+        &mut self[kind].flight
+    }
+}
+
 static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
+    Pool { heaps: Vec::new(), flight: Flight::NONE },
+    Pool { heaps: Vec::new(), flight: Flight::NONE },
+    Pool { heaps: Vec::new(), flight: Flight::NONE },
+    Pool { heaps: Vec::new(), flight: Flight::NONE },
+    Pool { heaps: Vec::new(), flight: Flight::NONE },
+    Pool { heaps: Vec::new(), flight: Flight::NONE },
 ]);
+
+/// Woken, with `POOLS`, when a heap is installed or a kind refused
+/// ([`take`]).
+static MADE: Condvar = Condvar::new();
+
+/// The longest a take short of room waits at its kind's gate with no heap of
+/// the kind made meanwhile, and the longest it waits in all ([`wait_turn`]).
+/// At a world's entry 14 upload heaps were made one after another in the
+/// driver, about 85 ms each: with a piece of 32 MiB, four takes to a heap,
+/// the last taker is served in about four rounds (340 ms). A wait ends after
+/// a stalled creation, not while the takes behind several are served.
+const HEAP_WAIT_MS: u64 = 250;
+const HEAP_WAIT_CAP_MS: u64 = 1_000;
+
+/// Whether takes of `kind` short of room make one heap at a time
+/// ([`take`]). Fixed tiles' heaps (4 MiB) and buffer objects' copies'
+/// (16 MiB) take 2-6 ms to make and were made one after another on one
+/// thread, never as a herd.
+fn single_flight(kind: Kind) -> bool {
+    !matches!(kind, Kind::CardTilesFixed | Kind::Copies)
+}
+
+/// What a take short of room does next ([`wait_turn`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Turn<T> {
+    /// It found room after all: the piece cut.
+    Room(T),
+    /// No heap of the kind can be made: the buffer is committed.
+    Refused,
+    /// It makes the kind's next heap, the gate shut behind it.
+    Owner,
+    /// The kind has no gate: it makes a heap, as any take may.
+    Ungated,
+    /// No heap of the kind was made for [`HEAP_WAIT_MS`]: it makes one past
+    /// the gate.
+    Quiet,
+    /// It waited [`HEAP_WAIT_CAP_MS`] in all: it makes one past the gate.
+    Capped,
+}
+
+/// A take's turn at its kind's gate: `room`, under `lock`, cuts a piece if a
+/// heap has one. Every time round room is looked for first, then refusal,
+/// then the gate: a take woken by a heap installed cuts from it even if a
+/// take past the gate has refused the kind meanwhile. A waiter holds no lock
+/// while it waits, and waits until a heap is made, for [`HEAP_WAIT_MS`] with
+/// none made, or [`HEAP_WAIT_CAP_MS`] in all, whichever is first. Also how
+/// long it waited, if it did.
+fn wait_turn<S: Flights, T>(
+    lock: &Mutex<S>,
+    cv: &Condvar,
+    kind: usize,
+    gated: bool,
+    mut room: impl FnMut(&mut S) -> Option<T>,
+) -> (Turn<T>, Option<Duration>) {
+    let quiet = Duration::from_millis(HEAP_WAIT_MS);
+    let cap = Duration::from_millis(HEAP_WAIT_CAP_MS);
+    // From the first wait: when it began, and when a heap was last made.
+    let mut waiting: Option<(Instant, Instant)> = None;
+    let waited = |w: Option<(Instant, Instant)>| w.map(|(began, _)| began.elapsed());
+    let mut s = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        if let Some(piece) = room(&mut *s) {
+            return (Turn::Room(piece), waited(waiting));
+        }
+        let flight = s.flight(kind);
+        if flight.refused {
+            return (Turn::Refused, waited(waiting));
+        }
+        if !gated {
+            return (Turn::Ungated, None);
+        }
+        if !flight.making {
+            flight.making = true;
+            return (Turn::Owner, waited(waiting));
+        }
+        let now = Instant::now();
+        let (began, progress) = *waiting.get_or_insert((now, now));
+        if now >= began + cap {
+            return (Turn::Capped, Some(now - began));
+        }
+        if now >= progress + quiet {
+            return (Turn::Quiet, Some(now - began));
+        }
+        let seen = flight.made;
+        let until = (began + cap).min(progress + quiet);
+        s = match cv.wait_timeout(s, until - now) {
+            Ok((s, _)) => s,
+            Err(e) => e.into_inner().0,
+        };
+        if s.flight(kind).made != seen
+            && let Some((_, progress)) = waiting.as_mut()
+        {
+            *progress = Instant::now();
+        }
+    }
+}
+
+/// The gate a take shut as its kind's maker ([`Turn::Owner`]). Opened by
+/// [`Gate::open`] under the lock guard that installs the heap or refuses the
+/// kind, `cv` notified once that guard is let go. Its drop opens it only on
+/// an early return or an unwind before that, and takes the lock to do so:
+/// `Mutex` is not reentrant, so it must never be dropped shut while this
+/// thread holds the lock. Declared before any guard of the lock, it is
+/// dropped after one.
+struct Gate<'a, S: Flights> {
+    lock: &'a Mutex<S>,
+    cv: &'a Condvar,
+    kind: usize,
+    shut: bool,
+}
+
+impl<'a, S: Flights> Gate<'a, S> {
+    fn new(lock: &'a Mutex<S>, cv: &'a Condvar, kind: usize) -> Self {
+        Gate { lock, cv, kind, shut: true }
+    }
+
+    /// Under the lock guard `s`: the gate open, a heap counted made, the drop
+    /// disarmed. The caller notifies `cv`.
+    fn open(&mut self, s: &mut S) {
+        if std::mem::take(&mut self.shut) {
+            s.flight(self.kind).open();
+        }
+    }
+}
+
+impl<S: Flights> Drop for Gate<'_, S> {
+    fn drop(&mut self) {
+        if std::mem::take(&mut self.shut) {
+            self.lock.lock().unwrap_or_else(PoisonError::into_inner).flight(self.kind).open();
+            self.cv.notify_all();
+        }
+    }
+}
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
@@ -463,6 +635,28 @@ static CHURN: [[AtomicU64; 2]; KINDS] = [const { [const { AtomicU64::new(0) }; 2
 /// Bytes of heaps released since the last card memory summary, by why
 /// ([`Why`]).
 static LET_GO: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// By kind, since the last card memory summary ([`churn`]): takes that
+/// waited at the gate, waits ended with no heap made for [`HEAP_WAIT_MS`],
+/// waits ended at [`HEAP_WAIT_CAP_MS`], and the longest wait in
+/// microseconds.
+static GATE: [[AtomicU64; 4]; KINDS] = [const { [const { AtomicU64::new(0) }; 4] }; KINDS];
+
+/// A take's wait at its kind's gate, counted for the card memory summary
+/// and the hitch line: a thread that submits and waits there is not taken
+/// for an unexplained stretch.
+fn note_wait<T>(kind: Kind, turn: &Turn<T>, waited: Duration) {
+    let us = waited.as_micros() as u64;
+    crate::host::note_hitch_us(crate::host::HITCH_HEAP_GATE, us);
+    let gate = &GATE[kind as usize];
+    gate[0].fetch_add(1, Ordering::Relaxed);
+    match turn {
+        Turn::Quiet => gate[1].fetch_add(1, Ordering::Relaxed),
+        Turn::Capped => gate[2].fetch_add(1, Ordering::Relaxed),
+        _ => 0,
+    };
+    gate[3].fetch_max(us, Ordering::Relaxed);
+}
 
 /// Why a heap was released.
 #[derive(Debug, Clone, Copy)]
@@ -506,36 +700,21 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
 /// heap is then installed under the lock, in a free number looked for again
 /// (one may have been released meanwhile), with its first piece cut from it.
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
-/// releases it before. Two takes short of room at once make a heap each; one
-/// that empties goes by the rule for empty heaps, as any other.
+/// releases it before.
+///
+/// Takes of a [`single_flight`] kind short of room make one heap at a time:
+/// at a world's entry eleven made an upload heap each at once, queued on one
+/// lock in the driver, with the translators behind it. One take makes the
+/// heap; the others wait ([`wait_turn`]) and cut from it, a heap serving at
+/// least two (a piece is at most [`MOST`], a heap at least twice that). A
+/// wait that sees no heap made for [`HEAP_WAIT_MS`], or lasts
+/// [`HEAP_WAIT_CAP_MS`], makes a heap past the gate, as every take did
+/// before. A heap that empties goes by the rule for empty heaps, as any
+/// other.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    // The heaps of the kind there were before this one, for the line said
-    // of a slow making.
-    let before = {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        let fullest = pool
-            .heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
-                h.runs.fits(len).then_some((h.runs.free_bytes, i))
-            })
-            .min_by_key(|&(free, _)| free);
-        if let Some((_, i)) = fullest
-            && let Some(h) = pool.heaps[i].as_mut()
-            && let Some(at) = h.runs.cut(len)
-        {
-            h.empty_since = None;
-            return Some((h.heap.clone(), i, at));
-        }
-        if pool.refused {
-            return None;
-        }
-        pool.heaps.iter().flatten().count()
-    };
+    // Before the gate, so that its maker holds it across the driver's call
+    // and the install only.
     let size = heap_size_of(kind);
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
@@ -555,6 +734,42 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
+    // The heaps of the kind there were before this one, for the line said
+    // of a slow making.
+    let mut before = 0;
+    let (turn, waited) = wait_turn(&POOLS, &MADE, kind as usize, single_flight(kind), |pools| {
+        let pool = &mut pools[kind as usize];
+        let fullest = pool
+            .heaps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| {
+                let h = h.as_ref()?;
+                h.runs.fits(len).then_some((h.runs.free_bytes, i))
+            })
+            .min_by_key(|&(free, _)| free);
+        if let Some((_, i)) = fullest
+            && let Some(h) = pool.heaps[i].as_mut()
+            && let Some(at) = h.runs.cut(len)
+        {
+            h.empty_since = None;
+            return Some((h.heap.clone(), i, at));
+        }
+        before = pool.heaps.iter().flatten().count();
+        None
+    });
+    // Shut by this take as the kind's maker, opened below under the guard
+    // that installs the heap or refuses the kind. Declared before any guard
+    // of `POOLS`, so dropped after one: its drop takes `POOLS`.
+    let mut gate = matches!(turn, Turn::Owner).then(|| Gate::new(&POOLS, &MADE, kind as usize));
+    if let Some(waited) = waited {
+        note_wait(kind, &turn, waited);
+    }
+    match turn {
+        Turn::Room(piece) => return Some(piece),
+        Turn::Refused => return None,
+        Turn::Owner | Turn::Ungated | Turn::Quiet | Turn::Capped => {}
+    }
     let mut heap: Option<ID3D12Heap> = None;
     // Timed for the hitch line (on any thread) and said when slow: several
     // takes short of room at once each make a heap, and at a world's entry
@@ -582,33 +797,51 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
     }
     let Some(heap) = made.ok().and(heap) else {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+        {
+            let mut pools = pools();
+            let flight = pools.flight(kind as usize);
+            if !flight.refused {
+                flight.refused = true;
+                tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+            }
+            // The waiters wake to the refusal and commit their buffers too.
+            if let Some(gate) = gate.as_mut() {
+                gate.open(&mut pools);
+            }
         }
+        MADE.notify_all();
         return None;
     };
-    crate::made::at("heap of placed buffers", size);
-    crate::hostmem::heap_of_pieces(kind.place(), size);
-    crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut runs = Runs::new(size);
     let first = runs.cut(len);
     debug_assert_eq!(first, Some(0));
     let made = Heap { heap: heap.clone(), runs, empty_since: None, temps: BTreeMap::new() };
-    let mut pools = pools();
-    let pool = &mut pools[kind as usize];
-    let number = match pool.heaps.iter().position(Option::is_none) {
-        Some(i) => {
-            pool.heaps[i] = Some(made);
-            i
+    let number = {
+        let mut pools = pools();
+        let pool = &mut pools[kind as usize];
+        let number = match pool.heaps.iter().position(Option::is_none) {
+            Some(i) => {
+                pool.heaps[i] = Some(made);
+                i
+            }
+            None => {
+                pool.heaps.push(Some(made));
+                pool.heaps.len() - 1
+            }
+        };
+        // A take past the gate counts its heap as progress too.
+        match gate.as_mut() {
+            Some(gate) => gate.open(&mut pools),
+            None => pools.flight(kind as usize).made += 1,
         }
-        None => {
-            pool.heaps.push(Some(made));
-            pool.heaps.len() - 1
-        }
+        number
     };
+    MADE.notify_all();
+    // After the waiters are woken: the heap holds this take's piece, so it
+    // cannot be released before these are counted.
+    crate::made::at("heap of placed buffers", size);
+    crate::hostmem::heap_of_pieces(kind.place(), size);
+    crate::host::name(&heap, || "a heap of placed buffers".into());
     Some((heap, number, 0))
 }
 
@@ -710,9 +943,25 @@ fn release(kind: Kind, released: Option<Heap>, idle: bool) {
 
 /// For the card memory summary (`crate::cardmem`), begun again: by kind the
 /// heaps made and released since the last, then the MiB released as the
-/// card's idle spare, emptied with another empty, and dead.
+/// card's idle spare, emptied with another empty, and dead; then by kind
+/// with a gate the takes that waited there, the waits ended with no heap
+/// made and at the cap, and the longest wait.
 pub(crate) fn churn() -> String {
     const NAMES: [&str; KINDS] = ["card", "upload", "readback", "shared", "fixed tiles", "copies"];
+    let gates = NAMES
+        .iter()
+        .zip(&GATE)
+        .zip(ALL)
+        .filter(|&(_, kind)| single_flight(kind))
+        .map(|((name, gate), _)| {
+            let [waited, quiet, capped, longest] = std::array::from_fn(|i| gate[i].swap(0, Ordering::Relaxed));
+            format!(
+                "{name} {waited} waited {quiet} quiet {capped} capped longest {:.1} ms",
+                longest as f64 / 1e3
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     let kinds = NAMES
         .iter()
         .zip(&CHURN)
@@ -722,7 +971,7 @@ pub(crate) fn churn() -> String {
         .collect::<Vec<_>>()
         .join(", ");
     let [idle, emptied, dead] = std::array::from_fn(|i| LET_GO[i].swap(0, Ordering::Relaxed) >> 20);
-    format!("{kinds}; let go {idle} MiB idle spare {emptied} MiB emptied {dead} MiB dead")
+    format!("{kinds}; let go {idle} MiB idle spare {emptied} MiB emptied {dead} MiB dead; gate {gates}")
 }
 
 /// Whether [`zero_finish`] and [`zero_start`] may find work.
@@ -1273,6 +1522,237 @@ mod tests {
         assert_eq!(h[0].as_ref().unwrap().dirty_bytes, 2 * MIB);
         assert!(start_across(&mut h, 0, 16 * MIB).is_empty());
         assert!(start_across::<Runs>(&mut [], 8, 4 * MIB).is_empty());
+    }
+
+    #[test]
+    fn every_kind_but_the_small_heaps_makes_one_heap_at_a_time() {
+        for kind in ALL {
+            let small = matches!(kind, Kind::CardTilesFixed | Kind::Copies);
+            assert_eq!(single_flight(kind), !small, "kind {}", kind as usize);
+            assert_eq!(ALL[kind as usize], kind);
+        }
+        // An ungated kind never waits, even with a heap being made.
+        let (m, cv) = gate_model();
+        m.lock().unwrap().flight.making = true;
+        let (turn, waited) = wait_turn(&m, &cv, 0, false, |_: &mut Model| None::<()>);
+        assert_eq!((turn, waited), (Turn::Ungated, None));
+    }
+
+    /// One kind's pool for [`wait_turn`] and [`Gate`]: `room` pieces left in
+    /// its heaps.
+    #[derive(Default)]
+    struct Model {
+        flight: Flight,
+        room: u32,
+    }
+
+    impl Flights for Model {
+        fn flight(&mut self, _: usize) -> &mut Flight {
+            &mut self.flight
+        }
+    }
+
+    fn gate_model() -> (Mutex<Model>, Condvar) {
+        (Mutex::new(Model::default()), Condvar::new())
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// A take short of room ([`take`]) on the model, without the driver: a
+    /// piece if there is room, else its turn at the gate. Its maker takes
+    /// `making` to make a heap of `serves` pieces (the first its own) and
+    /// installs it, or with `refuse` refuses the kind, and counts the makers
+    /// at once in `owners` and the heaps made in `made`.
+    fn take_model(
+        m: &Mutex<Model>,
+        cv: &Condvar,
+        making: Duration,
+        serves: u32,
+        refuse: bool,
+        owners: &AtomicU32,
+        made: &AtomicU32,
+    ) -> (Turn<()>, Option<Duration>) {
+        let (turn, waited) = wait_turn(m, cv, 0, true, |m: &mut Model| (m.room > 0).then(|| m.room -= 1));
+        if turn == Turn::Owner {
+            let mut gate = Gate::new(m, cv, 0);
+            assert_eq!(owners.fetch_add(1, Ordering::SeqCst), 0, "two makers at once");
+            std::thread::sleep(making);
+            owners.fetch_sub(1, Ordering::SeqCst);
+            let mut s = m.lock().unwrap();
+            if refuse {
+                s.flight.refused = true;
+            } else {
+                made.fetch_add(1, Ordering::SeqCst);
+                s.room += serves - 1;
+            }
+            gate.open(&mut s);
+            drop(s);
+            cv.notify_all();
+        }
+        (turn, waited)
+    }
+
+    /// `n` takes at once on a new model.
+    fn takes(n: usize, making: Duration, serves: u32, refuse: bool) -> (Vec<(Turn<()>, Option<Duration>)>, u32, Model) {
+        let (m, cv) = gate_model();
+        let (owners, made) = (AtomicU32::new(0), AtomicU32::new(0));
+        let got = std::thread::scope(|s| {
+            let takes: Vec<_> =
+                (0..n).map(|_| s.spawn(|| take_model(&m, &cv, making, serves, refuse, &owners, &made))).collect();
+            takes.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        (got, made.load(Ordering::SeqCst), m.into_inner().unwrap())
+    }
+
+    #[test]
+    fn one_take_makes_a_heap_while_the_others_wait_to_cut_from_it() {
+        let (got, made, model) = takes(8, ms(30), 4, false);
+        assert_eq!(got.len(), 8);
+        assert!(got.iter().all(|(t, _)| matches!(t, Turn::Room(()) | Turn::Owner)), "{got:?}");
+        // Eight takes, four to a heap: two heaps, not eight.
+        assert_eq!(made, 2);
+        assert_eq!(got.iter().filter(|(t, _)| *t == Turn::Owner).count(), 2);
+        assert_eq!(model.room, 0);
+        assert!(!model.flight.making && model.flight.made == 2);
+    }
+
+    #[test]
+    fn a_wait_lasts_while_heaps_are_being_made() {
+        // Four rounds of makings of 200 ms each: a waiter sees one made
+        // within HEAP_WAIT_MS every round, though it waits longer in all.
+        assert!(200 * 2 > HEAP_WAIT_MS && 200 < HEAP_WAIT_MS && 4 * 200 < HEAP_WAIT_CAP_MS);
+        let (got, made, model) = takes(16, ms(200), 4, false);
+        assert!(got.iter().all(|(t, _)| matches!(t, Turn::Room(()) | Turn::Owner)), "{got:?}");
+        assert_eq!(made, 4);
+        assert_eq!(model.room, 0);
+        let longest = got.iter().filter_map(|&(_, w)| w).max().unwrap();
+        assert!(longest > ms(HEAP_WAIT_MS), "{longest:?}");
+    }
+
+    #[test]
+    fn a_wait_ends_when_no_heap_is_made_for_a_while() {
+        // A maker that never finishes.
+        let (m, cv) = gate_model();
+        m.lock().unwrap().flight.making = true;
+        let got: Vec<_> = std::thread::scope(|s| {
+            let waits: Vec<_> = (0..3)
+                .map(|_| s.spawn(|| wait_turn(&m, &cv, 0, true, |m: &mut Model| (m.room > 0).then(|| m.room -= 1))))
+                .collect();
+            waits.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        for (turn, waited) in got {
+            assert_eq!(turn, Turn::Quiet);
+            let waited = waited.unwrap();
+            assert!(waited >= ms(HEAP_WAIT_MS) && waited < ms(HEAP_WAIT_MS + 200), "{waited:?}");
+        }
+    }
+
+    #[test]
+    fn a_wait_ends_at_the_cap_though_heaps_are_made() {
+        // Heaps made every 200 ms past the gate, their room taken at once.
+        let (m, cv) = gate_model();
+        m.lock().unwrap().flight.making = true;
+        let stop = AtomicBool::new(false);
+        let (turn, waited) = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(ms(200));
+                    m.lock().unwrap().flight.made += 1;
+                    cv.notify_all();
+                }
+            });
+            let got = wait_turn(&m, &cv, 0, true, |m: &mut Model| (m.room > 0).then(|| m.room -= 1));
+            stop.store(true, Ordering::SeqCst);
+            got
+        });
+        assert_eq!(turn, Turn::Capped);
+        let waited = waited.unwrap();
+        assert!(waited >= ms(HEAP_WAIT_CAP_MS) && waited < ms(HEAP_WAIT_CAP_MS + 300), "{waited:?}");
+    }
+
+    #[test]
+    fn a_refusal_wakes_every_waiter_at_once() {
+        let (got, made, model) = takes(5, ms(30), 4, true);
+        assert_eq!(made, 0);
+        assert_eq!(got.iter().filter(|(t, _)| *t == Turn::Owner).count(), 1);
+        for (turn, waited) in &got {
+            assert!(matches!(turn, Turn::Owner | Turn::Refused), "{turn:?}");
+            // Woken by the refusal, long before a wait would end.
+            assert!(waited.is_none_or(|w| w < ms(HEAP_WAIT_MS - 50)), "{waited:?}");
+        }
+        assert!(model.flight.refused && !model.flight.making && model.flight.made == 1);
+    }
+
+    #[test]
+    fn a_waiter_cuts_from_a_heap_installed_though_the_kind_is_refused_since() {
+        let (m, cv) = gate_model();
+        m.lock().unwrap().flight.making = true;
+        let (turn, waited) = std::thread::scope(|s| {
+            let w = s.spawn(|| wait_turn(&m, &cv, 0, true, |m: &mut Model| (m.room > 0).then(|| m.room -= 1)));
+            std::thread::sleep(ms(50));
+            {
+                let mut s = m.lock().unwrap();
+                s.room += 1;
+                s.flight.open();
+                // A take past the gate refused meanwhile.
+                s.flight.refused = true;
+            }
+            cv.notify_all();
+            w.join().unwrap()
+        });
+        assert_eq!(turn, Turn::Room(()));
+        assert!(waited.is_some_and(|w| w < ms(HEAP_WAIT_MS)));
+    }
+
+    #[test]
+    fn a_gate_left_shut_opens_on_its_drop_but_never_twice() {
+        let (m, cv) = gate_model();
+        let made = |m: &Mutex<Model>| {
+            let s = m.lock().unwrap();
+            assert!(!s.flight.making);
+            s.flight.made
+        };
+        // An early return before the install.
+        m.lock().unwrap().flight.making = true;
+        drop(Gate::new(&m, &cv, 0));
+        assert_eq!(made(&m), 1);
+        // An unwind before the install.
+        m.lock().unwrap().flight.making = true;
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _gate = Gate::new(&m, &cv, 0);
+            panic!("before the install");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(made(&m), 2);
+        // Opened under the lock guard and dropped while it is held: the drop
+        // takes no lock, or this thread would wait for itself here.
+        m.lock().unwrap().flight.making = true;
+        let mut gate = Gate::new(&m, &cv, 0);
+        let mut s = m.lock().unwrap();
+        gate.open(&mut s);
+        drop(gate);
+        assert!(!s.flight.making && s.flight.made == 3);
+        drop(s);
+        assert_eq!(made(&m), 3);
+    }
+
+    #[test]
+    fn a_waiter_whose_room_was_taken_makes_the_next_heap() {
+        let (m, cv) = gate_model();
+        m.lock().unwrap().flight.making = true;
+        let (turn, waited) = std::thread::scope(|s| {
+            let w = s.spawn(|| wait_turn(&m, &cv, 0, true, |m: &mut Model| (m.room > 0).then(|| m.room -= 1)));
+            std::thread::sleep(ms(50));
+            // A heap installed, its room taken by others before the waiter wakes.
+            m.lock().unwrap().flight.open();
+            cv.notify_all();
+            w.join().unwrap()
+        });
+        assert_eq!(turn, Turn::Owner);
+        assert!(waited.is_some_and(|w| w < ms(HEAP_WAIT_MS)), "{waited:?}");
+        assert!(m.lock().unwrap().flight.making);
     }
 }
 
