@@ -2182,8 +2182,10 @@ impl<T> Picks<T> {
         }
     }
 
-    /// Appends the slots whose watches overlap the sorted, disjoint changes.
+    /// Appends each slot whose watch overlaps a change returned by `joined`.
     fn slots_meeting(&mut self, changes: &[(u64, u64)], out: &mut Vec<u32>) {
+        debug_assert!(changes.iter().all(|&(start, end)| start < end));
+        debug_assert!(changes.windows(2).all(|pair| pair[0].1 <= pair[1].0));
         for &watch in &self.large_watches {
             if meets(changes, watch) {
                 out.extend(self.by_watch[&watch].iter().copied());
@@ -2203,15 +2205,35 @@ impl<T> Picks<T> {
             return;
         }
         self.seen_watches.clear();
-        for &(start, end) in changes {
+        // Streaming can change thousands of separate ranges in one bucket.
+        // Visit its watches once, testing against all changes that touch it.
+        // Sorted disjoint changes can only revisit the last bucket of a range.
+        let mut next_bucket = 0;
+        for (i, &(start, end)) in changes.iter().enumerate() {
             if end <= start {
                 continue;
             }
-            let first = start >> WATCH_BUCKET_SHIFT;
+            let first = (start >> WATCH_BUCKET_SHIFT).max(next_bucket);
             let last = (end - 1) >> WATCH_BUCKET_SHIFT;
-            for (_, watches) in self.by_bucket.range(first..=last) {
+            if first > last {
+                continue;
+            }
+            next_bucket = last + 1;
+            for (&bucket, watches) in self.by_bucket.range(first..=last) {
+                let mut past = i + 1;
+                if bucket == last {
+                    while past < changes.len() && (changes[past].0 >> WATCH_BUCKET_SHIFT) == bucket {
+                        past += 1;
+                    }
+                }
+                let local = &changes[i..past];
                 for &watch in watches {
-                    if watch.0 < end && watch.1 > start && self.seen_watches.insert(watch) {
+                    let hit = if local.len() == 1 {
+                        watch.0 < end && watch.1 > start
+                    } else {
+                        meets(local, watch)
+                    };
+                    if hit && self.seen_watches.insert(watch) {
                         out.extend(self.by_watch[&watch].iter().copied());
                     }
                 }
@@ -8743,6 +8765,38 @@ mod picks_tests {
             }
         }
         by_id.into_iter().map(|(id, (f, t))| (id, f, t)).collect()
+    }
+
+    #[test]
+    fn clustered_changes_match_a_direct_scan_once_per_slot() {
+        let mut picks = Picks::<()>::default();
+        let bucket = 1u64 << super::WATCH_BUCKET_SHIFT;
+        let watches = [
+            (1, 2), (3, 5), (10, 11), (bucket - 5, bucket + 5), (bucket + 6, bucket + 8),
+            (bucket + 10, bucket + 11), (2 * bucket, 4 * bucket), (4 * bucket, 4 * bucket + 1),
+            (4 * bucket, 4 * bucket + 1), (0, 6 * bucket), (7 * bucket, 7 * bucket + 1),
+            (8 * bucket, 13 * bucket),
+        ];
+        for (slot, watch) in watches.into_iter().enumerate() {
+            picks.update(slot as u32, Some(Picked { copy: None, watch, entry: None }));
+        }
+        let mut changes: Vec<_> = (0..1024).map(|i| (i * 8 + 2, i * 8 + 3)).collect();
+        changes.extend([
+            (bucket - 1, bucket + 2), (bucket + 8, bucket + 9), (bucket + 10, bucket + 11),
+            (bucket + 20, 4 * bucket), (4 * bucket + 2, 4 * bucket + 3), (6 * bucket, 6 * bucket + 2),
+            (6 * bucket + 10, 7 * bucket + 1),
+        ]);
+        let sparse = [(0, 4 * bucket + 1), (6 * bucket, 6 * bucket + 2), (6 * bucket + 10, 7 * bucket + 1)];
+        for ranges in [&changes[..], &changes[1024..], &changes[1025..], &changes[1027..1028], &sparse] {
+            let expected: Vec<_> = watches.iter().enumerate()
+                .filter(|&(_, &(from, to))| ranges.iter().any(|&(start, end)| start < to && from < end))
+                .map(|(slot, _)| slot as u32)
+                .collect();
+            let mut actual = Vec::new();
+            picks.slots_meeting(ranges, &mut actual);
+            actual.sort_unstable();
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]
