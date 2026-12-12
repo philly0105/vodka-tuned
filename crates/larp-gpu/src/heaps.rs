@@ -48,7 +48,9 @@
 //! MiB the driver commits and zeroes, 20-110 ms on whichever thread is short
 //! of room, and play released and made them again within seconds. The sweep
 //! lets their empties go instead, one at a time, by age, count and the
-//! machine's free memory ([`upload_release`]). A heap's number stays
+//! machine's free memory ([`upload_release`]). In loading, a thread of its
+//! own makes upload heaps up to that count ahead of need ([`fill_ahead`]).
+//! A heap's number stays
 //! its own while it lives (pieces name it); a released
 //! one's number is taken by the next heap made. Releasing is safe once every
 //! piece is free: a buffer's piece is given back when the host destroys the
@@ -736,27 +738,11 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
 /// other, or stays for the sweep if its kind [`keeps_empties`].
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    // Before the gate, so that its maker holds it across the driver's call
-    // and the install only.
-    let size = heap_size_of(kind);
-    let desc = D3D12_HEAP_DESC {
-        SizeInBytes: size,
-        Properties: match kind {
-            Kind::Card | Kind::CardTilesFixed | Kind::Copies => {
-                D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
-            }
-            Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
-            Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
-            Kind::Shared => D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_CUSTOM,
-                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-                ..Default::default()
-            },
-        },
-        Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-    };
+    // The upload heaps' maker, from the first upload take on (in loading).
+    #[cfg(not(test))]
+    if kind == Kind::Upload {
+        start_ahead(device);
+    }
     // The heaps of the kind there were before this one, for the line said
     // of a slow making.
     let mut before = 0;
@@ -794,6 +780,54 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         Turn::Refused => return None,
         Turn::Owner | Turn::Ungated | Turn::Quiet | Turn::Capped => {}
     }
+    let Some((heap, size)) = make_heap(device, kind, before) else {
+        {
+            let mut pools = pools();
+            let flight = pools.flight(kind as usize);
+            if !flight.refused {
+                flight.refused = true;
+                tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+            }
+            // The waiters wake to the refusal and commit their buffers too.
+            if let Some(gate) = gate.as_mut() {
+                gate.open(&mut pools);
+            }
+        }
+        MADE.notify_all();
+        return None;
+    };
+    let mut runs = Runs::new(size);
+    let first = runs.cut(len);
+    debug_assert_eq!(first, Some(0));
+    let made = Heap { heap: heap.clone(), runs, empty_since: None, temps: BTreeMap::new() };
+    let number = install(kind, made, gate.as_mut());
+    Some((heap, number, 0))
+}
+
+/// The driver's call that makes a heap of `kind`, with no lock held: the
+/// heap and its size, or `None` where the driver made none. Timed for the
+/// hitch line (on any thread) and said when slow, `before` the heaps of the
+/// kind there were before it; counted made for the card memory summary.
+fn make_heap(device: &ID3D12Device, kind: Kind, before: usize) -> Option<(ID3D12Heap, u64)> {
+    let size = heap_size_of(kind);
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: size,
+        Properties: match kind {
+            Kind::Card | Kind::CardTilesFixed | Kind::Copies => {
+                D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+            }
+            Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+            Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+            Kind::Shared => D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            },
+        },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    };
     let mut heap: Option<ID3D12Heap> = None;
     // Timed for the hitch line (on any thread) and said when slow: several
     // takes short of room at once each make a heap, and at a world's entry
@@ -822,26 +856,22 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             );
         }
     }
-    let Some(heap) = made.ok().and(heap) else {
-        {
-            let mut pools = pools();
-            let flight = pools.flight(kind as usize);
-            if !flight.refused {
-                flight.refused = true;
-                tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
-            }
-            // The waiters wake to the refusal and commit their buffers too.
-            if let Some(gate) = gate.as_mut() {
-                gate.open(&mut pools);
-            }
-        }
-        MADE.notify_all();
-        return None;
-    };
-    let mut runs = Runs::new(size);
-    let first = runs.cut(len);
-    debug_assert_eq!(first, Some(0));
-    let made = Heap { heap: heap.clone(), runs, empty_since: None, temps: BTreeMap::new() };
+    made.ok().and(heap).map(|heap| (heap, size))
+}
+
+/// A heap [`make_heap`] made, installed in its kind's pool under the lock,
+/// in a free number looked for there (one may have been released since the
+/// take looked): its number. With `gate`, the gate this thread shut as the
+/// kind's maker, opened under the same guard (its [`Gate`] declared by the
+/// caller before it); without, a heap made past the gate, counted as
+/// progress too. The waiters are woken once the guard is let go.
+#[track_caller]
+fn install(kind: Kind, made: Heap, gate: Option<&mut Gate<'_, [Pool; KINDS]>>) -> usize {
+    let heap = made.heap.clone();
+    let size = made.runs.size;
+    // Before it is installed: a heap installed empty (made ahead,
+    // [`fill_ahead`]) may be released at once, and is then counted gone.
+    crate::hostmem::heap_of_pieces(kind.place(), size);
     let number = {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
@@ -856,19 +886,99 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             }
         };
         // A take past the gate counts its heap as progress too.
-        match gate.as_mut() {
+        match gate {
             Some(gate) => gate.open(&mut pools),
             None => pools.flight(kind as usize).made += 1,
         }
         number
     };
     MADE.notify_all();
-    // After the waiters are woken: the heap holds this take's piece, so it
-    // cannot be released before these are counted.
     crate::made::at("heap of placed buffers", size);
-    crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::host::name(&heap, || "a heap of placed buffers".into());
-    Some((heap, number, 0))
+    number
+}
+
+/// The upload heaps' maker's device.
+#[cfg_attr(test, allow(dead_code))]
+struct Ahead(ID3D12Device);
+// SAFETY: D3D12 devices are free-threaded.
+unsafe impl Send for Ahead {}
+
+#[cfg_attr(test, allow(dead_code))]
+impl Ahead {
+    fn device(self) -> ID3D12Device {
+        self.0
+    }
+}
+
+/// Upload heaps made ahead by [`fill_ahead`] since the last card memory
+/// summary ([`churn`]).
+static AHEAD: AtomicU64 = AtomicU64::new(0);
+
+/// How long the upload heaps' maker rests between two heaps: the takes of
+/// loading go first at the driver.
+const AHEAD_REST_MS: u64 = 200;
+
+/// Starts the upload heaps' maker once, at the first upload take.
+#[cfg(not(test))]
+fn start_ahead(device: &ID3D12Device) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let ahead = Ahead(device.clone());
+        let spawned = std::thread::Builder::new().name("larp-heaps".into()).spawn(move || fill_ahead(&ahead.device()));
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "upload heaps: no thread to make them ahead; takes make their own");
+        }
+    });
+}
+
+/// Whether the upload heaps' maker makes another: fewer than
+/// [`UPLOAD_KEEP`] `held`, the kind not `refused`, and the machine's free
+/// memory `avail` at least [`SOME_RAM`] (`None`: unknown, taken as plenty).
+fn more_ahead(held: usize, refused: bool, avail: Option<u64>) -> bool {
+    held < UPLOAD_KEEP && !refused && avail.is_none_or(|a| a >= SOME_RAM)
+}
+
+/// The upload heaps' maker (`larp-heaps`): makes upload heaps up to
+/// [`UPLOAD_KEEP`], one at a time as the gate's maker, installed empty for
+/// the sweep's rule ([`upload_release`]), in loading, so that play's first
+/// takes short of room find one made instead of waiting for the driver. A
+/// creation in play stalls the other threads in the driver too (heap11a-long:
+/// one of 130 ms, five translators and the submitting thread behind it), so
+/// it makes at most [`UPLOAD_KEEP`] rounds and then ends. It stops at the
+/// first heap it need not or may not make: enough held, the kind refused,
+/// memory short, a take's heap being made for long ([`Turn::Quiet`],
+/// [`Turn::Capped`]: it never makes one past the gate), or the driver
+/// making none (the kind is then left to the takes, unrefused).
+#[cfg_attr(test, allow(dead_code))]
+fn fill_ahead(device: &ID3D12Device) {
+    let kind = Kind::Upload;
+    for _ in 0..UPLOAD_KEEP {
+        let (held, refused) = {
+            let mut pools = pools();
+            (pools[kind as usize].heaps.iter().flatten().count(), pools.flight(kind as usize).refused)
+        };
+        if !more_ahead(held, refused, crate::host::available_physical_ram()) {
+            return;
+        }
+        let mut before = 0;
+        let (turn, _) = wait_turn(&POOLS, &MADE, kind as usize, true, |pools| {
+            before = pools[kind as usize].heaps.iter().flatten().count();
+            (before >= UPLOAD_KEEP).then_some(())
+        });
+        if !matches!(turn, Turn::Owner) {
+            return;
+        }
+        // Declared before any guard of `POOLS` (its drop takes it): opened by
+        // the install, or by its drop if the driver makes none.
+        let mut gate = Gate::new(&POOLS, &MADE, kind as usize);
+        let Some((heap, size)) = make_heap(device, kind, before) else { return };
+        let made =
+            Heap { heap, runs: Runs::new(size), empty_since: Some(crate::host::now_ms()), temps: BTreeMap::new() };
+        install(kind, made, Some(&mut gate));
+        AHEAD.fetch_add(1, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(AHEAD_REST_MS));
+    }
 }
 
 /// Whether a piece of `kind` a buffer gives back is dirty, not free: only
@@ -991,7 +1101,8 @@ fn release(kind: Kind, released: Option<Heap>, idle: Option<Why>) {
 /// card's idle spare, emptied with another empty, dead, and as idle upload
 /// heaps; then by kind with a gate the takes that waited there, the waits
 /// ended with no heap made and at the cap, and the longest wait; then the
-/// upload heaps held now and how many of them are empty.
+/// upload heaps held now, how many of them are empty, and how many were
+/// made ahead ([`fill_ahead`]) since the last.
 pub(crate) fn churn() -> String {
     const NAMES: [&str; KINDS] = ["card", "upload", "readback", "shared", "fixed tiles", "copies"];
     let gates = NAMES
@@ -1024,7 +1135,8 @@ pub(crate) fn churn() -> String {
         .fold((0, 0), |(held, empty), h| (held + 1, empty + usize::from(h.runs.empty())));
     format!(
         "{kinds}; let go {idle} MiB idle spare {emptied} MiB emptied {dead} MiB dead {idle_upload} MiB idle upload; \
-         gate {gates}; upload held {held} empty {empty}"
+         gate {gates}; upload held {held} empty {empty} ahead {}",
+        AHEAD.swap(0, Ordering::Relaxed)
     )
 }
 
@@ -1734,6 +1846,8 @@ mod tests {
     struct Model {
         flight: Flight,
         room: u32,
+        /// Heaps held, for the upload heaps' maker's turn ([`fill_ahead`]).
+        held: usize,
     }
 
     impl Flights for Model {
@@ -1943,6 +2057,88 @@ mod tests {
         assert_eq!(turn, Turn::Owner);
         assert!(waited.is_some_and(|w| w < ms(HEAP_WAIT_MS)), "{waited:?}");
         assert!(m.lock().unwrap().flight.making);
+    }
+
+    #[test]
+    fn upload_heaps_are_made_ahead_only_short_of_the_keep_with_memory_to_spare() {
+        for held in 0..UPLOAD_KEEP {
+            for avail in [None, Some(SOME_RAM), Some(16 * GIB)] {
+                assert!(more_ahead(held, false, avail), "{held} {avail:?}");
+            }
+            assert!(!more_ahead(held, true, None));
+            assert!(!more_ahead(held, false, Some(SOME_RAM - 1)));
+            assert!(!more_ahead(held, false, Some(GIB)));
+        }
+        assert!(!more_ahead(UPLOAD_KEEP, false, None));
+        assert!(!more_ahead(UPLOAD_KEEP + 3, false, Some(16 * GIB)));
+    }
+
+    /// The upload heaps' maker's turn on the model ([`fill_ahead`]).
+    fn ahead_turn(m: &Mutex<Model>, cv: &Condvar) -> (Turn<()>, Option<Duration>) {
+        wait_turn(m, cv, 0, true, |m: &mut Model| (m.held >= UPLOAD_KEEP).then_some(()))
+    }
+
+    #[test]
+    fn the_maker_ahead_stops_when_enough_are_held_and_makes_when_the_gate_is_open() {
+        let (m, cv) = gate_model();
+        m.lock().unwrap().held = UPLOAD_KEEP;
+        assert_eq!(ahead_turn(&m, &cv), (Turn::Room(()), None));
+        assert!(!m.lock().unwrap().flight.making);
+        m.lock().unwrap().held = UPLOAD_KEEP - 1;
+        assert_eq!(ahead_turn(&m, &cv), (Turn::Owner, None));
+        assert!(m.lock().unwrap().flight.making);
+    }
+
+    #[test]
+    fn the_maker_ahead_waits_for_a_takes_heap_and_then_has_enough() {
+        let (m, cv) = gate_model();
+        {
+            let mut s = m.lock().unwrap();
+            s.held = UPLOAD_KEEP - 1;
+            s.flight.making = true;
+        }
+        let (turn, waited) = std::thread::scope(|s| {
+            let w = s.spawn(|| ahead_turn(&m, &cv));
+            std::thread::sleep(ms(50));
+            {
+                // The take installs its heap.
+                let mut s = m.lock().unwrap();
+                s.held += 1;
+                s.flight.open();
+            }
+            cv.notify_all();
+            w.join().unwrap()
+        });
+        assert_eq!(turn, Turn::Room(()));
+        assert!(waited.is_some_and(|w| w >= ms(40) && w < ms(HEAP_WAIT_MS)), "{waited:?}");
+        assert!(!m.lock().unwrap().flight.making);
+    }
+
+    #[test]
+    fn a_maker_ahead_that_makes_no_heap_leaves_the_gate_to_the_takes_unrefused() {
+        let (m, cv) = gate_model();
+        // Alone: the gate open again, a heap counted made, the kind not refused.
+        assert_eq!(ahead_turn(&m, &cv).0, Turn::Owner);
+        drop(Gate::new(&m, &cv, 0));
+        {
+            let s = m.lock().unwrap();
+            assert!(!s.flight.making && s.flight.made == 1 && !s.flight.refused);
+        }
+        // With a take waiting: it becomes the maker.
+        assert_eq!(ahead_turn(&m, &cv).0, Turn::Owner);
+        let gate = Gate::new(&m, &cv, 0);
+        let (turn, waited) = std::thread::scope(|s| {
+            // A take short of room waits at the gate the maker shut.
+            let t = s.spawn(|| wait_turn(&m, &cv, 0, true, |m: &mut Model| (m.room > 0).then(|| m.room -= 1)));
+            std::thread::sleep(ms(50));
+            // The driver made none: the maker returns and its gate drops.
+            drop(gate);
+            t.join().unwrap()
+        });
+        assert_eq!(turn, Turn::Owner);
+        assert!(waited.is_some_and(|w| w < ms(HEAP_WAIT_MS)), "{waited:?}");
+        let s = m.lock().unwrap();
+        assert!(!s.flight.refused && s.flight.made == 2 && s.flight.making);
     }
 }
 
