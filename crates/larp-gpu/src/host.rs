@@ -473,10 +473,16 @@ fn zero_copies(len: u64) -> impl Iterator<Item = (u64, u64)> {
 
 /// Zero fills ([`Host::zero_send`]) sent ahead of one submission, at most:
 /// they sit on the copy queue ahead of that submission's lists, so they are
-/// kept to about 0.2 ms of the copy engine (4 MiB) and about 0.14 ms of
-/// buffer creation (8 runs). The rest wait for the next submission.
+/// kept to an estimated 0.2 ms of the copy engine (4 MiB) and 0.14 ms of
+/// buffer creation (8 runs), neither measured. The rest wait for the next
+/// submission. This is the number of runs.
 const ZERO_RUNS: usize = 8;
+/// The bytes of [`ZERO_RUNS`]'s cap.
 const ZERO_BYTES: u64 = 4 << 20;
+/// Submissions [`Host::zero_send`] starts no fill for after a run's buffer
+/// could not be placed: the placement that failed is likely to fail again
+/// soon, and each try is a driver call under the submission lock.
+const ZERO_RETRY: u64 = 64;
 
 #[cfg(test)]
 mod copy_span_tests {
@@ -7651,7 +7657,7 @@ impl Host {
     /// placed over exactly that run, which no live buffer overlaps; at most
     /// [`ZERO_RUNS`] runs and [`ZERO_BYTES`] at a time, the rest at later
     /// submissions. A run whose buffer cannot be placed stays dirty and is
-    /// tried again then. The submission's queue must go behind these copies
+    /// tried again [`ZERO_RETRY`] submissions later. The submission's queue must go behind these copies
     /// ([`Host::behind_copies`]): their list is used again once `number`
     /// has finished ([`keep_copy`]).
     fn zero_send(&self, number: u64) {
@@ -7661,6 +7667,12 @@ impl Host {
         let _zone = larp_tracy::zone!("zero_send");
         // SAFETY: a plain query, never a wait.
         crate::heaps::zero_finish(unsafe { self.copy_fence.GetCompletedValue() });
+        // The first submission a fill may be started at again after a run's
+        // buffer could not be placed ([`ZERO_RETRY`]).
+        static RETRY_AT: AtomicU64 = AtomicU64::new(0);
+        if number < RETRY_AT.load(Ordering::Relaxed) {
+            return;
+        }
         let Some(zeros) = self.object_zeros() else { return };
         let started = crate::heaps::zero_start(ZERO_RUNS, ZERO_BYTES);
         if started.is_empty() {
@@ -7700,6 +7712,7 @@ impl Host {
                             );
                         });
                         failed = true;
+                        RETRY_AT.store(number.saturating_add(ZERO_RETRY), Ordering::Relaxed);
                         None
                     }
                 }

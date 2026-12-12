@@ -207,6 +207,12 @@ impl AsRef<Runs> for Heap {
     }
 }
 
+impl AsMut<Runs> for Heap {
+    fn as_mut(&mut self) -> &mut Runs {
+        &mut self.runs
+    }
+}
+
 /// Where a heap's bytes are. Each byte is in one of free, dirty or filling,
 /// or in a live piece (a buffer or [`Tiles`] holds it). Free bytes are cut
 /// for pieces; of [`Kind::Copies`] they are zero. Dirty ones were given back
@@ -230,6 +236,12 @@ struct Runs {
 
 impl AsRef<Runs> for Runs {
     fn as_ref(&self) -> &Runs {
+        self
+    }
+}
+
+impl AsMut<Runs> for Runs {
+    fn as_mut(&mut self) -> &mut Runs {
         self
     }
 }
@@ -536,10 +548,16 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     Some((heap, number, 0))
 }
 
-/// Gives a placed buffer's piece back, counted: of [`Kind::Copies`] dirty
-/// ([`returned`]), else free ([`put_back`]).
+/// Whether a piece of `kind` a buffer gives back is dirty, not free: only
+/// [`Kind::Copies`] keeps its free bytes zero (module comment).
+fn comes_back_dirty(kind: Kind) -> bool {
+    kind == Kind::Copies
+}
+
+/// Gives a placed buffer's piece back, counted: dirty where
+/// [`comes_back_dirty`] says so ([`returned`]), else free ([`put_back`]).
 fn give(kind: Kind, heap: usize, at: u64, len: u64) {
-    if kind == Kind::Copies {
+    if comes_back_dirty(kind) {
         returned(heap, at, len);
     } else {
         put_back(kind, heap, at, len);
@@ -615,10 +633,24 @@ pub(crate) fn zero_work() -> bool {
 pub(crate) fn zero_start(max_runs: usize, max_bytes: u64) -> Vec<(usize, ID3D12Heap, u64, u64)> {
     let mut pools = pools();
     let pool = &mut pools[Kind::Copies as usize];
+    start_across(&mut pool.heaps, max_runs, max_bytes)
+        .into_iter()
+        .filter_map(|(i, at, len)| Some((i, pool.heaps[i].as_ref()?.heap.clone(), at, len)))
+        .collect()
+}
+
+/// [`zero_start`]'s choice over a pool's heaps: dirty runs moved to filling
+/// ([`Runs::start`]) within the caps across all heaps, heaps with live
+/// pieces first and dead heaps last; each as its heap's number, the offset
+/// and the length.
+fn start_across<H: AsMut<Runs>>(heaps: &mut [Option<H>], max_runs: usize, max_bytes: u64) -> Vec<(usize, u64, u64)> {
     let mut order: Vec<usize> =
-        (0..pool.heaps.len()).filter(|&i| pool.heaps[i].as_ref().is_some_and(|h| h.runs.dirty_bytes > 0)).collect();
+        (0..heaps.len()).filter(|&i| heaps[i].as_mut().is_some_and(|h| h.as_mut().dirty_bytes > 0)).collect();
     order.sort_by_key(|&i| {
-        pool.heaps[i].as_ref().map_or(2, |h| if h.runs.live() > 0 { 0 } else { 1 + usize::from(h.runs.dead()) })
+        heaps[i].as_mut().map_or(2, |h| {
+            let r = h.as_mut();
+            if r.live() > 0 { 0 } else { 1 + usize::from(r.dead()) }
+        })
     });
     let mut started = Vec::new();
     let mut bytes = 0;
@@ -626,10 +658,10 @@ pub(crate) fn zero_start(max_runs: usize, max_bytes: u64) -> Vec<(usize, ID3D12H
         if started.len() >= max_runs || bytes >= max_bytes {
             break;
         }
-        let Some(h) = pool.heaps[i].as_mut() else { continue };
-        for (at, len) in h.runs.start(max_runs - started.len(), max_bytes - bytes) {
+        let Some(h) = heaps[i].as_mut() else { continue };
+        for (at, len) in h.as_mut().start(max_runs - started.len(), max_bytes - bytes) {
             bytes += len;
-            started.push((i, h.heap.clone(), at, len));
+            started.push((i, at, len));
         }
     }
     started
@@ -1067,6 +1099,57 @@ mod tests {
         assert!(let_go(&[None, Some(empty())], 0).is_empty());
         assert!(let_go::<Runs>(&[], 3).is_empty());
     }
+
+    /// Only buffer objects' copies come back dirty: were they put back free,
+    /// a piece taken again would hold its last buffer's bytes.
+    #[test]
+    fn only_copies_come_back_dirty() {
+        let kinds = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTilesFixed, Kind::Copies];
+        assert_eq!(kinds.len(), KINDS);
+        for kind in kinds {
+            assert_eq!(comes_back_dirty(kind), kind == Kind::Copies, "kind {}", kind as usize);
+        }
+    }
+
+    /// Fills across heaps keep to the caps together, heaps with live pieces
+    /// first and dead heaps last.
+    #[test]
+    fn fills_across_heaps_keep_to_the_caps_live_heaps_first() {
+        const MIB: u64 = 1 << 20;
+        let heaps = || {
+            // Dead: 2 MiB dirty, nothing live.
+            let mut dead = Runs::new(16 << 20);
+            let at = dead.cut(2 * MIB).unwrap();
+            dead.back(at, 2 * MIB);
+            // Live: 64 KiB live, then 3 MiB dirty.
+            let mut live = Runs::new(16 << 20);
+            live.cut(STEP).unwrap();
+            let at = live.cut(3 * MIB).unwrap();
+            live.back(at, 3 * MIB);
+            // Neither: 64 KiB filling, 64 KiB dirty, nothing live.
+            let mut neither = Runs::new(16 << 20);
+            let a = neither.cut(STEP).unwrap();
+            let b = neither.cut(STEP).unwrap();
+            neither.back(a, STEP);
+            assert_eq!(neither.start(1, STEP), [(a, STEP)]);
+            neither.back(b, STEP);
+            assert!(dead.dead() && live.live() > 0 && neither.live() == 0 && !neither.dead());
+            vec![Some(dead), None, Some(live), Some(neither)]
+        };
+        let mut h = heaps();
+        let started = start_across(&mut h, 8, 4 * MIB);
+        // The live heap's 3 MiB, the other's 64 KiB, then what the bytes leave of the dead one's.
+        assert_eq!(started, [(2, STEP, 3 * MIB), (3, STEP, STEP), (0, 0, MIB - STEP)]);
+        assert_eq!(started.iter().map(|r| r.2).sum::<u64>(), 4 * MIB);
+        let dead = h[0].as_ref().unwrap();
+        assert_eq!((dead.dirty_bytes, dead.filling_bytes), (MIB + STEP, MIB - STEP));
+        // The runs cap holds across heaps too: the dead heap waits.
+        let mut h = heaps();
+        assert_eq!(start_across(&mut h, 2, 16 * MIB), [(2, STEP, 3 * MIB), (3, STEP, STEP)]);
+        assert_eq!(h[0].as_ref().unwrap().dirty_bytes, 2 * MIB);
+        assert!(start_across(&mut h, 0, 16 * MIB).is_empty());
+        assert!(start_across::<Runs>(&mut [], 8, 4 * MIB).is_empty());
+    }
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
@@ -1134,7 +1217,8 @@ impl Piece {
 /// A buffer of `size` bytes of `kind` for `pool`, placed in a heap of ours,
 /// starting in `state` with `flags`; `None` where it is too large for one
 /// or no heap can be made (the caller makes a committed one, as before).
-/// Its bytes are not zeroed.
+/// Its bytes are not zeroed, except for [`Kind::Copies`], whose pieces are
+/// zero when taken (module comment).
 #[track_caller]
 pub(crate) fn buffer(
     device: &ID3D12Device,
