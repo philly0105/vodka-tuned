@@ -939,6 +939,18 @@ fn more_ahead(held: usize, refused: bool, avail: Option<u64>) -> bool {
     held < UPLOAD_KEEP && !refused && avail.is_none_or(|a| a >= SOME_RAM)
 }
 
+/// The upload heaps' maker's room at the gate ([`wait_turn`]): enough
+/// `held` already, [`UPLOAD_KEEP`] or more, and it makes none.
+fn ahead_room(held: usize) -> Option<()> {
+    (held >= UPLOAD_KEEP).then_some(())
+}
+
+/// Whether the upload heaps' maker makes a heap on its `turn`: only as the
+/// gate's maker, never past the gate ([`Turn::Quiet`], [`Turn::Capped`]).
+fn ahead_makes<T>(turn: &Turn<T>) -> bool {
+    matches!(turn, Turn::Owner)
+}
+
 /// The upload heaps' maker (`larp-heaps`): makes upload heaps up to
 /// [`UPLOAD_KEEP`], one at a time as the gate's maker, installed empty for
 /// the sweep's rule ([`upload_release`]), in loading, so that play's first
@@ -964,9 +976,9 @@ fn fill_ahead(device: &ID3D12Device) {
         let mut before = 0;
         let (turn, _) = wait_turn(&POOLS, &MADE, kind as usize, true, |pools| {
             before = pools[kind as usize].heaps.iter().flatten().count();
-            (before >= UPLOAD_KEEP).then_some(())
+            ahead_room(before)
         });
-        if !matches!(turn, Turn::Owner) {
+        if !ahead_makes(&turn) {
             return;
         }
         // Declared before any guard of `POOLS` (its drop takes it): opened by
@@ -1006,6 +1018,27 @@ fn keeps_empties(kind: Kind) -> bool {
     kind == Kind::Upload
 }
 
+/// Whether an emptied heap of `kind` is stamped `empty_since`, for the trims
+/// (`trim_idle_card_spare`, [`trim_idle_uploads`]): the card's frame heaps
+/// and upload heaps only. The other kinds, buffer objects' copies among
+/// them, keep their one empty spare (16 MiB for those) for the whole run.
+fn ages_empty(kind: Kind) -> bool {
+    matches!(kind, Kind::Card | Kind::Upload)
+}
+
+/// What a piece back does to its kind's `heaps` once joined into heap
+/// `changed` ([`put_back`]): the heaps to release ([`let_go`]), and whether
+/// the rule would have released some that are kept instead, as a kind that
+/// [`keeps_empties`] does.
+fn back_rule<H: AsRef<Runs>>(kind: Kind, heaps: &[Option<H>], changed: usize) -> (Vec<usize>, bool) {
+    let gone = let_go(heaps, changed);
+    if keeps_empties(kind) {
+        (Vec::new(), !gone.is_empty())
+    } else {
+        (gone, false)
+    }
+}
+
 /// Said once: an emptied upload heap kept that the rule would have released.
 static KEPT_SAID: AtomicBool = AtomicBool::new(false);
 
@@ -1019,19 +1052,12 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
         let pool = &mut pools[kind as usize];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.runs.join(at, len);
-        // Only the card's frame heaps and upload heaps are aged, for the
-        // trims (`trim_idle_card_spare`, `trim_idle_uploads`): the other
-        // kinds, buffer objects' copies among them, keep their one empty
-        // spare (16 MiB for those) for the whole run.
-        if matches!(kind, Kind::Card | Kind::Upload) && h.runs.empty() {
+        if ages_empty(kind) && h.runs.empty() {
             h.empty_since = Some(crate::host::now_ms());
         }
-        if keeps_empties(kind) {
-            first_kept = !KEPT_SAID.load(Ordering::Relaxed) && !let_go(&pool.heaps, heap).is_empty();
-            Vec::new()
-        } else {
-            release_rule(pool, heap)
-        }
+        let (gone, kept) = back_rule(kind, &pool.heaps, heap);
+        first_kept = kept && !KEPT_SAID.load(Ordering::Relaxed);
+        gone.into_iter().filter_map(|i| pool.heaps[i].take()).collect::<Vec<_>>()
     };
     if first_kept && !KEPT_SAID.swap(true, Ordering::Relaxed) {
         tracing::info!("heaps: keeping emptied upload heaps (keep {UPLOAD_KEEP})");
@@ -1360,7 +1386,28 @@ mod tests {
     fn only_upload_heaps_are_kept_when_they_empty() {
         for kind in ALL {
             assert_eq!(keeps_empties(kind), kind == Kind::Upload, "kind {}", kind as usize);
+            assert_eq!(ages_empty(kind), matches!(kind, Kind::Card | Kind::Upload), "kind {}", kind as usize);
         }
+    }
+
+    /// A piece back that leaves an upload heap empty beside another empty
+    /// one releases nothing and says the rule was passed over; the card's
+    /// frame heaps go by the rule, as before.
+    #[test]
+    fn a_piece_back_keeps_an_emptied_upload_heap_and_releases_a_card_one() {
+        const SIZE: u64 = 16 << 20;
+        let empty = || Runs::new(SIZE);
+        let live = || {
+            let mut r = Runs::new(SIZE);
+            r.cut(STEP).unwrap();
+            r
+        };
+        assert_eq!(back_rule(Kind::Upload, &[Some(empty()), Some(empty())], 0), (vec![], true));
+        assert_eq!(back_rule(Kind::Card, &[Some(empty()), Some(empty())], 0), (vec![0], false));
+        // The last empty one is the spare either way: nothing to pass over.
+        assert_eq!(back_rule(Kind::Upload, &[Some(empty()), Some(live())], 0), (vec![], false));
+        assert_eq!(back_rule(Kind::Card, &[Some(empty()), Some(live())], 0), (vec![], false));
+        assert_eq!(back_rule(Kind::Upload, &[Some(live()), Some(empty())], 0), (vec![], false));
     }
 
     const GIB: u64 = 1 << 30;
@@ -1418,7 +1465,15 @@ mod tests {
         assert_eq!(upload_release(&heaps, 10 * HOUR, avail), Some(3));
         assert_eq!(upload_release(&heaps, 10 * HOUR, None), Some(3));
         // Never a heap with a live piece, whatever its age says.
-        let live_old = [(false, Some(0)), (true, Some(5_000)), (true, Some(6_000)), (false, None), (false, None), (false, None), (false, None)];
+        let live_old = [
+            (false, Some(0)),
+            (true, Some(5_000)),
+            (true, Some(6_000)),
+            (false, None),
+            (false, None),
+            (false, None),
+            (false, None),
+        ];
         assert_eq!(upload_release(&live_old, 10 * HOUR, avail), Some(1));
         assert_eq!(upload_release(&live_old, 10 * HOUR, Some(GIB)), Some(1));
     }
@@ -1441,7 +1496,8 @@ mod tests {
     fn an_empty_upload_heap_of_no_known_age_is_never_chosen() {
         let heaps = [(true, None), (true, Some(1_000)), (true, None)];
         assert_eq!(upload_release(&heaps, 0, Some(GIB)), Some(1));
-        let ageless = [(true, None), (true, None), (false, Some(0)), (false, None), (false, None), (false, None), (false, None)];
+        let ageless =
+            [(true, None), (true, None), (false, Some(0)), (false, None), (false, None), (false, None), (false, None)];
         for avail in [None, Some(GIB), Some(3 * GIB)] {
             assert_eq!(upload_release(&ageless, 10 * HOUR, avail), None);
         }
@@ -2075,7 +2131,20 @@ mod tests {
 
     /// The upload heaps' maker's turn on the model ([`fill_ahead`]).
     fn ahead_turn(m: &Mutex<Model>, cv: &Condvar) -> (Turn<()>, Option<Duration>) {
-        wait_turn(m, cv, 0, true, |m: &mut Model| (m.held >= UPLOAD_KEEP).then_some(()))
+        wait_turn(m, cv, 0, true, |m: &mut Model| ahead_room(m.held))
+    }
+
+    #[test]
+    fn the_maker_ahead_makes_only_as_the_gates_maker_below_the_keep() {
+        assert!(ahead_makes(&Turn::<()>::Owner));
+        for turn in [Turn::Room(()), Turn::Refused, Turn::Ungated, Turn::Quiet, Turn::Capped] {
+            assert!(!ahead_makes(&turn), "{turn:?}");
+        }
+        for held in 0..UPLOAD_KEEP {
+            assert_eq!(ahead_room(held), None, "{held}");
+        }
+        assert_eq!(ahead_room(UPLOAD_KEEP), Some(()));
+        assert_eq!(ahead_room(UPLOAD_KEEP + 2), Some(()));
     }
 
     #[test]
