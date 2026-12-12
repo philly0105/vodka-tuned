@@ -2811,11 +2811,10 @@ static CLAMP_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 static BUDGETS: Stock<BudgetSpare> = Stock::new();
 
 /// The budgets made at the first host list ([`BUDGETS`]), and made up to
-/// again once the stock fell below [`BUDGETS_KEEP`].
+/// again whenever the stock is short of it.
 const BUDGETS_FIRST: usize = 320;
-/// Below it the stock is made up again, one pair at a time and only while
-/// no list took one for [`BUDGETS_QUIET_MS`]: never in a world's entry.
-const BUDGETS_KEEP: usize = 64;
+/// No pair is made until no list took one for this long, the first making
+/// included once a list took one: never in a world's entry.
 const BUDGETS_QUIET_MS: u64 = 1_000;
 /// Between two pairs made up again.
 const BUDGETS_PACE_MS: u64 = 4;
@@ -2846,6 +2845,9 @@ struct Stock<T> {
     lowest: std::sync::atomic::AtomicUsize,
     /// [`now_ms`] at the last take, found or not.
     last_take_ms: AtomicU64,
+    /// Set after the first take's [`Stock::last_take_ms`]: till then that
+    /// says nothing.
+    took: std::sync::atomic::AtomicBool,
     /// Once made full the first time: from then an empty stock is said
     /// (once).
     filled: std::sync::atomic::AtomicBool,
@@ -2861,6 +2863,7 @@ impl<T> Stock<T> {
             inline: AtomicU64::new(0),
             lowest: std::sync::atomic::AtomicUsize::new(usize::MAX),
             last_take_ms: AtomicU64::new(0),
+            took: std::sync::atomic::AtomicBool::new(false),
             filled: std::sync::atomic::AtomicBool::new(false),
             dry_said: std::sync::atomic::AtomicBool::new(false),
         }
@@ -2887,6 +2890,7 @@ impl<T> Stock<T> {
             (spare, spares.len())
         };
         self.last_take_ms.store(now_ms(), Ordering::Relaxed);
+        self.took.store(true, Ordering::Release);
         self.lowest.fetch_min(left, Ordering::Relaxed);
         self.taken_one.notify_one();
         if spare.is_some() {
@@ -2903,6 +2907,11 @@ impl<T> Stock<T> {
     /// A budget made by its list, with no spare.
     fn made_inline(&self) {
         self.inline.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether a list took one (or found none) yet.
+    fn took_any(&self) -> bool {
+        self.took.load(Ordering::Acquire)
     }
 
     /// Milliseconds since the last take.
@@ -2938,28 +2947,44 @@ pub(crate) fn budgets_summary() -> String {
     BUDGETS.summary()
 }
 
-/// What the budgets' maker does next ([`keep_budgets`]).
-#[derive(Debug, PartialEq)]
-enum Refill {
-    /// Waits for a take.
-    Idle,
-    /// Waits this many ms for no take to come for [`BUDGETS_QUIET_MS`].
-    Hold(u64),
-    /// Makes one pair.
-    Make,
+/// What a making waits before its next pair ([`fill`]): 0 if no list took
+/// one yet or none for `quiet_ms`, else the rest of that window.
+fn hold_ms(took_any: bool, since_take_ms: u64, quiet_ms: u64) -> u64 {
+    if took_any { quiet_ms.saturating_sub(since_take_ms) } else { 0 }
 }
 
-/// With `len` spares, a making up begun if `refilling`, and `quiet_ms`
-/// since the last take: up to [`BUDGETS_FIRST`] once below
-/// [`BUDGETS_KEEP`], only while quiet.
-fn refill_next(len: usize, refilling: bool, quiet_ms: u64) -> Refill {
-    if len >= BUDGETS_FIRST || (!refilling && len >= BUDGETS_KEEP) {
-        Refill::Idle
-    } else if quiet_ms < BUDGETS_QUIET_MS {
-        Refill::Hold(BUDGETS_QUIET_MS - quiet_ms)
-    } else {
-        Refill::Make
+/// Makes spares into `stock` until it holds `target` or `target` were made
+/// (lists taking as fast as it makes cannot keep it going), each only once
+/// [`hold_ms`] says the lists are quiet, `pace_ms` apart. No lock is held
+/// while it makes. Made, and the longest making in us.
+fn fill<T>(
+    stock: &Stock<T>,
+    target: usize,
+    quiet_ms: u64,
+    pace_ms: u64,
+    mut make: impl FnMut() -> Option<T>,
+    failed: impl Fn(),
+) -> (usize, u64) {
+    let (mut made, mut longest_us) = (0usize, 0u64);
+    while made < target && stock.len() < target {
+        let hold = hold_ms(stock.took_any(), stock.quiet_ms(), quiet_ms);
+        if hold > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(hold));
+            continue;
+        }
+        let one = std::time::Instant::now();
+        let Some(spare) = make() else {
+            failed();
+            continue;
+        };
+        longest_us = longest_us.max(one.elapsed().as_micros() as u64);
+        made += 1;
+        stock.push(spare);
+        if pace_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(pace_ms));
+        }
     }
+    (made, longest_us)
 }
 
 /// A budget pair as [`HostList::budget`] makes one: none with no mapped
@@ -2991,8 +3016,9 @@ fn start_budgets() {
     });
 }
 
-/// The budgets' maker ([`BUDGETS`]): [`BUDGETS_FIRST`] at once, then made
-/// up as [`refill_next`] says. No lock is held while it makes.
+/// The budgets' maker ([`BUDGETS`]): up to [`BUDGETS_FIRST`] at once (held
+/// while lists take, once one took), then made up to it again, paced,
+/// whenever the stock is short and the lists are quiet ([`fill`]).
 #[cfg_attr(test, allow(dead_code))]
 fn keep_budgets(host: &'static Host) {
     fn failed() {
@@ -3004,36 +3030,29 @@ fn keep_budgets(host: &'static Host) {
     }
     let stock = &BUDGETS;
     let started = std::time::Instant::now();
-    let (mut made, mut longest_us) = (0usize, 0u64);
-    while stock.len() < BUDGETS_FIRST {
-        let one = std::time::Instant::now();
-        let Some(spare) = make_spare(host) else {
-            failed();
-            continue;
-        };
-        longest_us = longest_us.max(one.elapsed().as_micros() as u64);
-        made += 1;
-        stock.push(spare);
-    }
+    let (made, longest_us) = fill(stock, BUDGETS_FIRST, BUDGETS_QUIET_MS, 0, || make_spare(host), failed);
     stock.filled.store(true, Ordering::Relaxed);
     tracing::info!(
-        "list budgets: {made} made ahead in {} ms (longest {longest_us} us)",
-        started.elapsed().as_millis()
+        "list budgets: {made} made ahead in {} ms (longest {longest_us} us, {} in stock)",
+        started.elapsed().as_millis(),
+        stock.len()
     );
-    let mut refilling = false;
     loop {
-        let next = refill_next(stock.len(), refilling, stock.quiet_ms());
-        refilling = next != Refill::Idle;
-        match next {
-            Refill::Idle => stock.wait(1_000),
-            Refill::Hold(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
-            Refill::Make => match make_spare(host) {
-                Some(spare) => {
-                    stock.push(spare);
-                    std::thread::sleep(std::time::Duration::from_millis(BUDGETS_PACE_MS));
-                }
-                None => failed(),
-            },
+        if stock.len() >= BUDGETS_FIRST {
+            stock.wait(1_000);
+            continue;
+        }
+        let started = std::time::Instant::now();
+        let (made, longest_us) =
+            fill(stock, BUDGETS_FIRST, BUDGETS_QUIET_MS, BUDGETS_PACE_MS, || make_spare(host), failed);
+        // Said when it may show beside a hitch; one pair after a list's
+        // first clamp in play is not.
+        if made >= 16 || longest_us >= 2_000 {
+            tracing::info!(
+                "list budgets: {made} made up in {} ms (longest {longest_us} us, {} in stock)",
+                started.elapsed().as_millis(),
+                stock.len()
+            );
         }
     }
 }
@@ -17892,16 +17911,65 @@ mod list_budget_tests {
     }
 
     #[test]
-    fn the_stock_is_made_up_only_below_keep_and_only_while_quiet() {
+    fn a_making_holds_only_while_lists_take() {
         let quiet = BUDGETS_QUIET_MS;
-        assert_eq!(refill_next(BUDGETS_FIRST, false, quiet), Refill::Idle);
-        assert_eq!(refill_next(BUDGETS_KEEP, false, quiet), Refill::Idle);
-        assert_eq!(refill_next(BUDGETS_KEEP - 1, false, quiet), Refill::Make);
-        assert_eq!(refill_next(BUDGETS_KEEP - 1, false, 300), Refill::Hold(quiet - 300));
-        // Once begun, up to the first count.
-        assert_eq!(refill_next(BUDGETS_KEEP, true, quiet), Refill::Make);
-        assert_eq!(refill_next(BUDGETS_FIRST - 1, true, 0), Refill::Hold(quiet));
-        assert_eq!(refill_next(BUDGETS_FIRST, true, quiet), Refill::Idle);
+        // No list took one yet: the first making runs straight through.
+        assert_eq!(hold_ms(false, 0, quiet), 0);
+        assert_eq!(hold_ms(true, 300, quiet), quiet - 300);
+        assert_eq!(hold_ms(true, quiet, quiet), 0);
+        assert_eq!(hold_ms(true, quiet + 5, quiet), 0);
+    }
+
+    #[test]
+    fn a_fill_makes_up_to_its_target() {
+        let stock = Stock::<u32>::new();
+        stock.push(0);
+        let mut next = 0;
+        let (made, _) = fill(&stock, 5, 0, 0, || { next += 1; Some(next) }, || panic!("no failure"));
+        assert_eq!((made, stock.len()), (4, 5));
+        assert_eq!(fill(&stock, 5, 0, 0, || Some(9), || panic!("no failure")).0, 0);
+    }
+
+    #[test]
+    fn lists_taking_as_fast_as_a_fill_makes_cannot_keep_it_going() {
+        let stock = Stock::<u32>::new();
+        let (made, _) = fill(
+            &stock,
+            8,
+            0,
+            0,
+            || {
+                // A list takes the last one made each time.
+                stock.take();
+                Some(1)
+            },
+            || panic!("no failure"),
+        );
+        assert_eq!(made, 8);
+        assert_eq!(stock.len(), 1);
+    }
+
+    #[test]
+    fn a_fill_holds_after_a_take_for_the_quiet_window() {
+        let stock = Stock::<u32>::new();
+        let mut times = Vec::new();
+        let (made, _) = fill(
+            &stock,
+            3,
+            60,
+            0,
+            || {
+                times.push(std::time::Instant::now());
+                if times.len() == 2 {
+                    stock.take();
+                }
+                Some(1)
+            },
+            || panic!("no failure"),
+        );
+        assert_eq!(made, 3);
+        let held = times[2] - times[1];
+        assert!(held >= std::time::Duration::from_millis(50), "held {held:?}");
     }
 
     fn list() -> (&'static Host, HostList) {
@@ -17999,6 +18067,17 @@ mod list_budget_tests {
         assert_eq!(got, va(card));
         assert_ne!(got, mapped);
         assert_eq!(counts(&stock), (1, 0));
+        done(list);
+    }
+
+    #[test]
+    #[ignore = "requires D3D12; real committed buffers; takes from the shared stock"]
+    fn a_list_budget_comes_from_the_shared_stock() {
+        let (host, list) = list();
+        let spare = make_spare(host).unwrap();
+        let card = spare.card.clone().expect("the card's copy");
+        BUDGETS.push(spare);
+        assert_eq!(list.budget(), Some(va(&card)));
         done(list);
     }
 }
