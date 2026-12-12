@@ -45,21 +45,53 @@ const ALIGN: u64 = 1 << 16;
 const SLACK: u64 = 64 << 20;
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
-/// (with the one placed in now).
+/// (with the one placed in now); for the card's memory summary, since the
+/// start: copies placed, those refused by the bound ([`may_grow`]) and heaps
+/// the host would not make.
 #[derive(Default)]
 struct Counts {
+    name: &'static str,
     live: AtomicU64,
     kept: AtomicU64,
+    placed: AtomicU64,
+    refused: AtomicU64,
+    failed: AtomicU64,
 }
 
 impl Counts {
-    const fn new() -> Self {
-        Self { live: AtomicU64::new(0), kept: AtomicU64::new(0) }
+    const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            live: AtomicU64::new(0),
+            kept: AtomicU64::new(0),
+            placed: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+        }
     }
 }
 
-static OWNED: Counts = Counts::new();
-static UPLOADED: Counts = Counts::new();
+static OWNED: Counts = Counts::new("owned");
+static UPLOADED: Counts = Counts::new("uploaded");
+
+/// For the card's memory summary (`crate::cardmem`): per class, copies
+/// placed, MiB of copies alive and of heaps kept, refusals by the bound and
+/// heaps the host would not make.
+pub(crate) fn summary() -> String {
+    [&OWNED, &UPLOADED]
+        .map(|c| {
+            format!(
+                "{} {} placed {} MiB live {} MiB kept {} refused {} failed",
+                c.name,
+                c.placed.load(Relaxed),
+                c.live.load(Relaxed) >> 20,
+                c.kept.load(Relaxed) >> 20,
+                c.refused.load(Relaxed),
+                c.failed.load(Relaxed)
+            )
+        })
+        .join(", ")
+}
 
 /// A heap's share of `Counts::kept`, given back when the last copy in it
 /// and the heap's turn as the one placed in are over.
@@ -138,14 +170,29 @@ impl<H: Clone> Slabs<H> {
                 book: n.book.clone(),
                 bytes,
             };
+            counts.placed.fetch_add(1, Relaxed);
             return Some((n.heap.clone(), at, placed));
         }
         // The last heap is let go here: the copies in it hold it.
         self.now = None;
         if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+            // Said once per class: from here copies may be committed on
+            // their own until enough are let go.
+            if counts.refused.fetch_add(1, Relaxed) == 0 {
+                tracing::info!(
+                    class = counts.name,
+                    live_mb = counts.live.load(Relaxed) >> 20,
+                    kept_mb = counts.kept.load(Relaxed) >> 20,
+                    "host copies: a heap refused by the growth bound; the copy is made on its own (said once per class)"
+                );
+            }
             return None;
         }
-        let heap = make()?;
+        let Some(heap) = make() else {
+            counts.failed.fetch_add(1, Relaxed);
+            return None;
+        };
+        counts.placed.fetch_add(1, Relaxed);
         counts.kept.fetch_add(HEAP, Relaxed);
         let book = Arc::new(Book { counts });
         let (at, end) = fit(0, bytes)?;
@@ -207,7 +254,7 @@ fn make(counts: &Counts, name: &'static str) -> Option<ID3D12Heap> {
     let Some(heap) = made.as_ref().ok().and(heap) else {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
-            tracing::warn!(error = ?made.err(), "host copies: no heap to place them in: each is made on its own (said once)")
+            tracing::warn!(class = counts.name, error = ?made.err(), "host copies: no heap to place them in: each is made on its own (said once)")
         });
         return None;
     };
@@ -272,6 +319,27 @@ mod tests {
         assert_eq!(c.kept.load(Relaxed), HEAP);
         slabs.now = None;
         assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn placements_refusals_and_failed_heaps_are_counted() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> {
+            counts: c,
+            now: None,
+        };
+        // Heaps kept past the bound refuse a new one.
+        c.kept.store(SLACK + HEAP, Relaxed);
+        assert!(slabs.place(1, || unreachable!()).is_none());
+        c.kept.store(0, Relaxed);
+        assert!(slabs.place(1, || None).is_none());
+        let a = slabs.place(1, || Some(1)).unwrap();
+        let b = slabs.place(1, || unreachable!()).unwrap();
+        assert_eq!(
+            (c.placed.load(Relaxed), c.refused.load(Relaxed), c.failed.load(Relaxed)),
+            (2, 1, 1)
+        );
+        drop((a, b));
     }
 
     /// Places 200,000 copies of 64 KiB, the `n`th let go `life(n)` copies

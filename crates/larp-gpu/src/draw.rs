@@ -4441,6 +4441,8 @@ impl State {
             return Some(gpu);
         };
         let started = std::time::Instant::now();
+        // For the pass's line: host copies made on any thread while it runs.
+        let copies_before = crate::shadow::copies_made();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
         // Per host heap: what each slot's buffer view reads, kept from pass
@@ -4463,6 +4465,13 @@ impl State {
         let ended = crate::descriptor::ended_count();
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
+        // For the pass's line: why a pass looks at every slot (the heap's
+        // first, or a log that lost some of the counts since the last).
+        let first_pass = picks.passes == 0;
+        let changes_lost = changes.is_none();
+        let releases_lost = entries.is_none();
+        let change_gap = seq.saturating_sub(picks.seq);
+        let release_gap = ended.saturating_sub(picks.ended);
         let mut slots = host.buffer_changes();
         let mut why = [0u64; 5];
         let all = match (picks.passes, changes, entries) {
@@ -4523,6 +4532,7 @@ impl State {
         for (count, n) in HEAP_PASS_WHY.iter().zip(why) {
             count.fetch_add(n, Ordering::Relaxed);
         }
+        let selected_at = std::time::Instant::now();
         // Whether the device was there before the pass: a view that removes
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4611,6 +4621,8 @@ impl State {
             }
             picks.update(index, now);
         }
+        let resolved_at = std::time::Instant::now();
+        let new_copies = crate::shadow::copies_made().wrapping_sub(copies_before);
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans = picks.published_spans();
@@ -4651,8 +4663,45 @@ impl State {
         let pass_us = started.elapsed().as_micros() as u64;
         HEAP_BUFFER_MICROS.fetch_add(pass_us, Ordering::Relaxed);
         crate::host::note_hitch_us(crate::host::HITCH_HEAP_PASS, pass_us);
-        if all {
-            tracing::info!(slots = slots.len(), pass_us, "heap buffer views: full scan");
+        // Every full scan is said, and a pass of 20 ms or more at most once a
+        // second, with the count of those held back since the last said.
+        let held = if all || pass_us < 20_000 {
+            None
+        } else {
+            static SAID_AT: AtomicU64 = AtomicU64::new(0);
+            static HELD: AtomicU64 = AtomicU64::new(0);
+            // One past the millisecond of the last line, 0 before the first.
+            let now = crate::host::now_ms();
+            let last = SAID_AT.load(Ordering::Relaxed);
+            if (last == 0 || now >= last + 999)
+                && SAID_AT.compare_exchange(last, now + 1, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+            {
+                Some(HELD.swap(0, Ordering::Relaxed))
+            } else {
+                HELD.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        };
+        if all || held.is_some() {
+            tracing::info!(
+                slots = slots.len(),
+                pass_us,
+                first_pass,
+                changes_lost,
+                releases_lost,
+                change_gap,
+                release_gap,
+                written = why[0],
+                released = why[1],
+                changed = why[2],
+                select_us = selected_at.duration_since(started).as_micros() as u64,
+                resolve_us = resolved_at.duration_since(selected_at).as_micros() as u64,
+                copies = spans.len(),
+                new_copies,
+                suppressed = held.unwrap_or(0),
+                "heap buffer views: {}",
+                if all { "full scan" } else { "slow pass" }
+            );
         }
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.

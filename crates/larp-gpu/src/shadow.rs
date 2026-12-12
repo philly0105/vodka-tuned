@@ -1910,6 +1910,16 @@ pub(crate) fn uploaded_copies() -> [u64; 2] {
     std::array::from_fn(|i| UPLOADED_LIVE[i].load(Ordering::Relaxed))
 }
 
+/// The next copy's [`Shadow::id`].
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Host copies made since the start, on any thread, those lost to another
+/// thread's among them: read before and after a heap pass, what it and the
+/// threads beside it made (`crate::draw`).
+pub(crate) fn copies_made() -> u64 {
+    NEXT_ID.load(Ordering::Relaxed) - 1
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         // Never counted (`Shadow::pieces`).
@@ -2327,10 +2337,7 @@ impl Shadow {
             used: AtomicU64::new(crate::host::moment()),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
-            id: {
-                static NEXT: AtomicU64 = AtomicU64::new(1);
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            },
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             card: None,
             seen: AtomicU64::new(u64::MAX),
             window: false,
