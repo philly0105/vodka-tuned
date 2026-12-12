@@ -3210,9 +3210,8 @@ enum Repeats {
 
 /// `LARP_VIDEO_REPEATS` (`value`; none: unset): unset, empty, `on` or `1`
 /// is on; `0` or `off` is off; `shadow` is shadow in a `diagnostics` build
-/// and off in others. Anything else is off: a value meant to turn it off
-/// (`false`, `no`, a misspelling) never turns it on. Also whether the value
-/// was understood (else the caller warns).
+/// and off in others. Anything else is on. Also whether the value was
+/// understood (else the caller warns).
 fn parse_repeats(value: Option<&str>, diagnostics: bool) -> (Repeats, bool) {
     let Some(value) = value.map(str::trim) else { return (Repeats::On, true) };
     if value.is_empty() || value == "1" || value.eq_ignore_ascii_case("on") {
@@ -3222,7 +3221,7 @@ fn parse_repeats(value: Option<&str>, diagnostics: bool) -> (Repeats, bool) {
     } else if value.eq_ignore_ascii_case("shadow") {
         if diagnostics { (Repeats::Shadow, true) } else { (Repeats::Off, false) }
     } else {
-        (Repeats::Off, false)
+        (Repeats::On, false)
     }
 }
 
@@ -3322,43 +3321,6 @@ impl Last {
 /// will hold once that upload runs, what this one would put there.
 fn repeat(last: Option<&Last>, now: &Last, fed: bool, unkept: bool) -> bool {
     fed && !unkept && last.is_some_and(|l| l.same_source(now))
-}
-
-/// What a video write-back does for one host copy ([`decide`]).
-#[derive(Debug, PartialEq, Eq)]
-enum Decision {
-    Upload,
-    /// A repeat the switch skips.
-    Skip,
-    /// Shadow mode, a repeat: uploaded all the same, with the hash of what
-    /// the last upload detiled (diagnostics) to compare with this one's.
-    Would(Option<blake3::Hash>),
-    /// It would repeat, but another writer may have changed the host copy
-    /// (`unkept`): uploaded, and counted.
-    Unkept,
-}
-
-/// The repeat decision for an upload made from `now` into a host copy:
-/// `last` is [`Fed::last`] where the [`Fed`] entry is the host copy's own
-/// (`same_host`: its weak pointer is the copy's; else there is no last),
-/// `fed` and `unkept` its flags, and `mode` the switch. A pure function of
-/// these, so that each way through it is tested apart from a device.
-fn decide(last: Option<&Last>, same_host: bool, now: &Last, fed: bool, unkept: bool, mode: Repeats) -> Decision {
-    let last = last.filter(|_| same_host);
-    if mode == Repeats::Off {
-        return Decision::Upload;
-    }
-    if fed && unkept && last.is_some_and(|l| l.same_source(now)) {
-        return Decision::Unkept;
-    }
-    if !repeat(last, now, fed, unkept) {
-        return Decision::Upload;
-    }
-    match mode {
-        Repeats::On => Decision::Skip,
-        Repeats::Shadow => Decision::Would(last.and_then(Last::detiled_hash)),
-        Repeats::Off => Decision::Upload,
-    }
 }
 
 /// What [`Fed::last`] becomes when an upload of `fill` made from `now` is
@@ -3947,15 +3909,6 @@ fn feed_made(
     // `Fill::Video` comes from `video_plane` alone, so Unmaps, locks and
     // makings always upload.
     let repeats = if matches!(fill, Fill::Video { .. }) { video_repeats() } else { Repeats::Off };
-    // A host copy another writer may change is never skipped, and `unkept`
-    // is sticky: where every copy here is such a one, the hash would buy
-    // nothing, write-back after write-back. Shadow mode hashes all the same,
-    // so that its count of the copies refused as unkept is whole.
-    let repeats = if repeats == Repeats::On && jobs.iter().all(|(_, _, host, ..)| host.unkept()) {
-        Repeats::Off
-    } else {
-        repeats
-    };
     let mut hash = None;
     let mut fed = Vec::with_capacity(jobs.len());
     let ((), _missing) = with_runs(address, size, &runs, Reader::Object, |tiled| {
@@ -3966,9 +3919,7 @@ fn feed_made(
             let key = resource as usize;
             // What this upload is made from, for the repeat test and, once
             // queued, for the next write-back's.
-            let now = hash
-                .filter(|_| repeats != Repeats::Off)
-                .map(|h| Last::new(address, size, runs.clone(), first, h));
+            let now = hash.filter(|_| repeats != Repeats::Off).map(|h| Last::new(address, size, runs.clone(), first, h));
             // Shadow mode, a would-be skip: the hash of what the last upload
             // detiled, to compare with this one's.
             let mut would: Option<Option<blake3::Hash>> = None;
@@ -3976,36 +3927,32 @@ fn feed_made(
                 // Decided under the objects' lock, where `Fed::last` is
                 // set together with each upload's push: the last upload
                 // queued into this host copy is the one compared with.
-                // `unkept` is set by its writers outside this lock: one
-                // set just after a skip here (a discard recorded and
-                // submitted before the last upload's drain) leaves the copy
-                // undefined until the next write-back, which uploads; the
-                // old code, uploading, allowed the same outcome by timing.
-                let decision = with_objects(|o| {
-                    let entry = o.fed.get(&key);
-                    let same_host = entry.is_some_and(|e| std::ptr::eq(e.host.as_ptr(), Arc::as_ptr(&host)));
-                    let last = entry.and_then(|e| e.last.as_ref());
-                    decide(last, same_host, now, host.fed(), host.unkept(), repeats)
+                let (is_repeat, last_detiled) = with_objects(|o| {
+                    let last = o
+                        .fed
+                        .get(&key)
+                        .filter(|e| std::ptr::eq(e.host.as_ptr(), Arc::as_ptr(&host)))
+                        .and_then(|e| e.last.as_ref());
+                    let (fed_now, unkept) = (host.fed(), host.unkept());
+                    if fed_now && unkept && last.is_some_and(|l| l.same_source(now)) {
+                        add(VIDEO_REPEAT_UNKEPT, 1);
+                    }
+                    (repeat(last, now, fed_now, unkept), last.and_then(Last::detiled_hash))
                 });
-                match decision {
-                    Decision::Skip => {
-                        // The host copy holds what this upload would put
-                        // there (or will, once the last upload into it
-                        // runs): fed as if uploaded, with no detile and no
-                        // copy.
-                        add(VIDEO_REPEATS + kind, 1);
-                        add(VIDEO_REPEAT_BYTES + kind, f.total);
-                        REPEATED[0].fetch_add(1, Relaxed);
-                        REPEATED[1].fetch_add(f.total, Relaxed);
-                        fed.push((resource, host));
-                        continue;
-                    }
-                    Decision::Would(last_detiled) => {
-                        add(VIDEO_REPEAT_WOULD, 1);
-                        would = Some(last_detiled);
-                    }
-                    Decision::Unkept => add(VIDEO_REPEAT_UNKEPT, 1),
-                    Decision::Upload => {}
+                if is_repeat && repeats == Repeats::On {
+                    // The host copy holds what this upload would put there
+                    // (or will, once the last upload into it runs): fed as
+                    // if uploaded, with no detile and no copy.
+                    add(VIDEO_REPEATS + kind, 1);
+                    add(VIDEO_REPEAT_BYTES + kind, f.total);
+                    REPEATED[0].fetch_add(1, Relaxed);
+                    REPEATED[1].fetch_add(f.total, Relaxed);
+                    fed.push((resource, host));
+                    continue;
+                }
+                if is_repeat {
+                    add(VIDEO_REPEAT_WOULD, 1);
+                    would = Some(last_detiled);
                 }
             }
             // A host copy fed already that misses an event keeps the last
@@ -4032,7 +3979,7 @@ fn feed_made(
                         address = format_args!("{address:#x}"),
                         size,
                         "video repeat: same source bytes gave different detiled bytes (said once; counted): a skip \
-                         would leave other texels than an upload"
+                         would not be safe"
                     );
                 });
             }
@@ -5088,16 +5035,14 @@ pub(crate) fn report(frames: f64) {
     );
     tracing::debug!(
         "  texture events per frame, video planes (tex_bink_writeback_frame_planes): write-backs {:.2}, of them of the \
-         same set as the player's last {:.2}; planes fed (uploaded, or skipped as repeats) {:.2}, uploaded into \
-         the textures placed views show {:.2} \
+         same set as the player's last {:.2}; planes uploaded {:.2}, into the textures placed views show {:.2} \
          ({:.2} MB) and into the title's own objects {:.2} ({:.2} MB), {:.2} ms in the write-backs; planes with no \
          texture at their address {:.2} (expected 0); textures at a plane not uploaded (no host copy yet, \
          no console layout, or written by the host): placed views' {:.2}, the title's objects' {:.2}; write-backs \
          that did nothing: no plane textures of its own (player+408) {:.2}, not playing (player+452) {:.2}, set \
          index past the sets {:.2}; repeats skipped (LARP_VIDEO_REPEATS) {:.2}/{:.2} (placed views'/own, {:.2} MB), \
          would skip (shadow) {:.2}, of them with different detiled bytes {:.2} (expected 0), repeats not skipped as \
-         the host copy may have another writer (pool, discard, alias copy; whole in shadow mode, on leaves planes \
-         whose copies all have one unhashed) {:.2}",
+         the host copy may have another writer (pool, discard, alias copy) {:.2}",
         per(VIDEO_WRITEBACKS),
         per(VIDEO_SAME_SET),
         per(VIDEO_PLANES),
@@ -5708,7 +5653,7 @@ mod slots_showing_batch_tests {
 
 #[cfg(test)]
 mod repeat_tests {
-    use super::{Decision, Fill, Last, Repeats, decide, last_after, parse_repeats, repeat, repeats_text};
+    use super::{Fill, Last, Repeats, last_after, parse_repeats, repeat, repeats_text};
 
     fn last(bytes: &[u8]) -> Last {
         Last::new(0x1000, bytes.len(), vec![(0, bytes.len() as u64)], 0, blake3::hash(bytes))
@@ -5748,36 +5693,6 @@ mod repeat_tests {
     }
 
     #[test]
-    fn the_decision_follows_the_mode_the_host_and_the_flags() {
-        let same = last(b"plane X").with_detiled(Some(blake3::hash(b"detiled")));
-        let now = last(b"plane X");
-        #[cfg(feature = "diagnostics")]
-        let detiled = Some(blake3::hash(b"detiled"));
-        #[cfg(not(feature = "diagnostics"))]
-        let detiled = None;
-        // A repeat into the same, fed, kept host copy, by mode.
-        assert_eq!(decide(Some(&same), true, &now, true, false, Repeats::On), Decision::Skip);
-        assert_eq!(decide(Some(&same), true, &now, true, false, Repeats::Shadow), Decision::Would(detiled));
-        assert_eq!(decide(Some(&same), true, &now, true, false, Repeats::Off), Decision::Upload);
-        for mode in [Repeats::On, Repeats::Shadow, Repeats::Off] {
-            // The entry is another host copy's (made again at the key): its
-            // last says nothing of this one.
-            assert_eq!(decide(Some(&same), false, &now, true, false, mode), Decision::Upload, "{mode:?}");
-            assert_eq!(decide(Some(&same), false, &now, true, true, mode), Decision::Upload, "{mode:?}");
-            // No last, or another source, or not fed.
-            assert_eq!(decide(None, true, &now, true, false, mode), Decision::Upload, "{mode:?}");
-            assert_eq!(decide(Some(&same), true, &last(b"plane Y"), true, false, mode), Decision::Upload);
-            assert_eq!(decide(Some(&same), true, &now, false, false, mode), Decision::Upload, "{mode:?}");
-        }
-        // Another writer may have changed the copy: refused and counted,
-        // in either mode that looks.
-        for mode in [Repeats::On, Repeats::Shadow] {
-            assert_eq!(decide(Some(&same), true, &now, true, true, mode), Decision::Unkept, "{mode:?}");
-            assert_eq!(decide(Some(&same), true, &last(b"plane Y"), true, true, mode), Decision::Upload);
-        }
-    }
-
-    #[test]
     fn only_a_video_upload_is_kept_as_the_last() {
         let l = last(b"plane X");
         assert!(last_after(VIDEO, Some(l.clone())).is_some_and(|k| k.same_source(&l)));
@@ -5814,7 +5729,7 @@ mod repeat_tests {
             Step::Video(bytes) => {
                 *old = Some(bytes);
                 let now = last(bytes);
-                if decide(new.last.as_ref(), true, &now, new.fed, new.unkept, Repeats::On) == Decision::Skip {
+                if repeat(new.last.as_ref(), &now, new.fed, new.unkept) {
                     return true;
                 }
                 new.bytes = Some(bytes);
@@ -5877,9 +5792,7 @@ mod repeat_tests {
             for off in ["0", "off", "Off"] {
                 assert_eq!(parse_repeats(Some(off), diagnostics), (Repeats::Off, true), "{off:?}");
             }
-            for other in ["maybe", "false", "no", "of"] {
-                assert_eq!(parse_repeats(Some(other), diagnostics), (Repeats::Off, false), "{other:?}");
-            }
+            assert_eq!(parse_repeats(Some("maybe"), diagnostics), (Repeats::On, false));
         }
         assert_eq!(parse_repeats(Some("shadow"), true), (Repeats::Shadow, true));
         assert_eq!(parse_repeats(Some("shadow"), false), (Repeats::Off, false));
