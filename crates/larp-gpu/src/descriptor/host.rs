@@ -105,6 +105,33 @@ pub(crate) struct HostHeap {
 /// bits), and not 0, which is a slot that shows nothing.
 const REMADE_AWAY: u64 = u32::MAX as u64;
 
+/// Whether a making of a title slot names it to the next heap pass
+/// ([`HostHeap::buffer_changes`]): `buffer`, the slot holds a buffer view
+/// now; `held`, it was among the slots holding one before; `drawn_from`,
+/// for a draw's making (not made again), the key in `made` it found.
+///
+/// A slot that joins or leaves the set is named, and so is every buffer
+/// view a write or drain makes. A draw's making of a slot already in the
+/// set is named unless the key it found was 0. In this heap a slot is in
+/// the set with key 0 only after a making that is not a draw left a buffer
+/// view for later (`later` in [`HostHeap::make_from`]), and that making
+/// named it: a draw's making of a buffer view sets the key of its record,
+/// a null, a record of no view or a view of no buffer takes the slot out
+/// of the set, and
+/// [`HostHeap::unmake_shown`] clears only slots that show a texture. So
+/// such a slot is still named, or a pass took it and made it, reading the
+/// record as it is then, before taking its key. Naming it again is the
+/// pass naming its own work, every slot it made coming back as written at
+/// the next pass. A key that is not 0 and not the record's is a record
+/// that came without a device call (titles copy descriptors as bytes) over
+/// a view the slot was made of, and nothing else says it came: named.
+fn names_written(buffer: bool, held: bool, drawn_from: Option<u64>) -> bool {
+    if !buffer {
+        return held;
+    }
+    !(held && drawn_from == Some(0))
+}
+
 /// Who makes a title slot's host slot ([`HostHeap::mirror_by`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum By {
@@ -1439,8 +1466,9 @@ impl HostHeap {
 
     /// Records what title slot `index` now holds for shaders that pick
     /// buffers from the heap: its element stride in the table, and whether
-    /// it is a buffer view at all.
-    fn note_buffer(&self, index: u32, view: Option<&View>) {
+    /// it is a buffer view at all. `drawn_from`: for a draw's making (not
+    /// made again), the key in `made` it found ([`names_written`]).
+    fn note_buffer(&self, index: u32, view: Option<&View>, drawn_from: Option<u64>) {
         if self.sampler {
             return;
         }
@@ -1471,16 +1499,11 @@ impl HostHeap {
             return;
         }
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        let was = if stride.is_some() {
-            buffers.insert(index);
-            true
-        } else {
-            buffers.remove(&index)
-        };
+        let held = if stride.is_some() { !buffers.insert(index) } else { buffers.remove(&index) };
         if let Some(mirror) = &self.mirror {
             mirror.set_buffer(index, stride.is_some());
         }
-        if was {
+        if names_written(stride.is_some(), held, drawn_from) {
             self.changed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1946,11 +1969,11 @@ impl HostHeap {
                 made.set(0);
                 self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
                 self.make_null(index);
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, None);
                 crate::texevents::not_shown(handle);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, None);
             } else {
                 // (A slot made null meanwhile whose record names no view now:
                 // a hold of it is over; the title's write ends it, not a bind.)
@@ -2007,7 +2030,8 @@ impl HostHeap {
                     crate::texevents::not_shown(handle);
                 }
             }
-            self.note_buffer(index, Some(&view));
+            // The key read before it is overwritten below ([`names_written`]).
+            self.note_buffer(index, Some(&view), (for_draw && !again).then(|| made.get()));
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or
@@ -4235,5 +4259,67 @@ mod tests {
         assert_eq!(s.clear_range_count(3, 4), 1);
         assert_eq!(s.take(1), Some(3));
         assert_eq!(s.take(1), None);
+    }
+
+    #[test]
+    fn names_written_skips_only_a_draw_making_a_slot_left_for_it() {
+        // (buffer, held, drawn_from) -> named
+        let cases = [
+            // A write or drain of a buffer view, new or not.
+            ((true, false, None), true),
+            ((true, true, None), true),
+            // A draw making a slot new to the set.
+            ((true, false, Some(0)), true),
+            ((true, false, Some(7 << 32 | 3)), true),
+            // A draw making a slot a write left for it: the pass's own.
+            ((true, true, Some(0)), false),
+            // A draw finding another record than the one made: a byte copy.
+            ((true, true, Some(7 << 32 | 3)), true),
+            ((true, true, Some(REMADE_AWAY)), true),
+            // Out of the set.
+            ((false, true, None), true),
+            ((false, true, Some(0)), true),
+            ((false, true, Some(7 << 32 | 3)), true),
+            // Never in it.
+            ((false, false, None), false),
+            ((false, false, Some(0)), false),
+            ((false, false, Some(7 << 32 | 3)), false),
+        ];
+        for ((buffer, held, drawn_from), named) in cases {
+            assert_eq!(names_written(buffer, held, drawn_from), named, "{buffer} {held} {drawn_from:?}");
+        }
+    }
+
+    #[test]
+    fn a_pass_making_written_slots_does_not_name_them_again() {
+        // The sets as `HostHeap::note_buffer` keeps them, for one slot
+        // through what the title and the pass do to it.
+        let mut buffers = std::collections::BTreeSet::new();
+        let mut changed = std::collections::HashSet::new();
+        let mut note = |buffer: bool, drawn_from: Option<u64>| {
+            let held = if buffer { !buffers.insert(5) } else { buffers.remove(&5) };
+            if names_written(buffer, held, drawn_from) {
+                changed.insert(5);
+            }
+            std::mem::take(&mut changed).contains(&5)
+        };
+        let a = 1 << 32 | 9;
+        let b = 2 << 32 | 9;
+        // The title writes a buffer view: named, left for a draw (key 0).
+        assert!(note(true, None));
+        // The pass makes it from the key 0 the write left: not named again.
+        assert!(!note(true, Some(0)));
+        // The title copies another buffer view's bytes over it: the next
+        // draw finds the key of `a`, not the record's.
+        assert!(note(true, Some(a)));
+        // The title writes again with a call, and a draw makes it.
+        assert!(note(true, None));
+        assert!(!note(true, Some(0)));
+        // A draw of a slot that was no buffer view before.
+        assert!(note(false, None));
+        assert!(note(true, Some(b)));
+        // A null, then a draw finding no view.
+        assert!(note(false, None));
+        assert!(!note(false, Some(0)));
     }
 }
