@@ -1911,6 +1911,7 @@ static UPLOADED_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Copies of buffer objects made since the start, other than `LARP_OBJECT_DIRECT`'s:
 /// placed in a heap of ours (`Host::object_buffer`), and committed on their own.
+/// Copies made, among them those a racing lookup's store left unused.
 static UPLOADED_PLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// For the card's memory summary (`crate::cardmem`): [`UPLOADED_PLACED`].
@@ -2649,11 +2650,13 @@ impl Shadow {
                 let placed = (size != 0 && size <= crate::heaps::COPIES_MOST && host.object_zeros().is_some())
                     .then(|| host.object_buffer(size))
                     .flatten();
-                UPLOADED_PLACED[usize::from(placed.is_none())].fetch_add(1, Ordering::Relaxed);
-                match placed {
-                    Some(buffer) => (buffer, None, true),
-                    None => (host.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, false),
-                }
+                let (buffer, unzeroed) = match placed {
+                    Some(buffer) => (buffer, true),
+                    None => (host.uav_buffer(crate::hostmem::Pool::Copies, size)?, false),
+                };
+                // Counted once the buffer exists: a failed creation is not a copy.
+                UPLOADED_PLACED[usize::from(!unzeroed)].fetch_add(1, Ordering::Relaxed);
+                (buffer, None, unzeroed)
             }
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
@@ -4642,11 +4645,7 @@ fn owned_upload_held(
             }
         }
     }
-    // An unzeroed copy's first send: zeros over the rest of its buffer.
-    let zeros = match why {
-        Upload::First if shadow.unzeroed => tail_zeros(len, shadow.host_shape().0),
-        _ => 0,
-    };
+    let zeros = send_zeros(matches!(why, Upload::First), shadow.unzeroed, len, shadow.host_shape().0);
     sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, zeros, arena });
     objdirect::queued(shadow);
     OWNED_WAITING.store(true, Ordering::Release);
@@ -4659,6 +4658,13 @@ fn tail_zeros(len: u64, width: u64) -> u64 {
     width.saturating_sub(len)
 }
 
+/// The zeros a send of `len` of the title's bytes into a copy `width` bytes
+/// wide carries: the rest of the buffer on an unzeroed copy's first send,
+/// none on any other (a later send's bytes land over ones already sent).
+fn send_zeros(first: bool, unzeroed: bool, len: u64, width: u64) -> u64 {
+    if first && unzeroed { tail_zeros(len, width) } else { 0 }
+}
+
 /// [`lookup`]'s store of an unzeroed copy ([`Shadow::unzeroed`]) whose first
 /// upload found no upload memory: a send of zeros over its whole buffer,
 /// queued under the table's write lock before it is let go (the order
@@ -4667,7 +4673,12 @@ fn tail_zeros(len: u64, width: u64) -> u64 {
 /// it queues behind this one, and its bytes win. Nothing else is done under
 /// [`OWNED_SENDS`]: the buffer of zeros was made before the copy was.
 fn zeros_only(copy: &Arc<Shadow>) {
-    let Some(zeros) = host().and_then(|h| h.object_zeros()) else { return };
+    // An unzeroed copy was placed only once the buffer of zeros existed,
+    // and it is never let go: not finding it here is a broken invariant.
+    let Some(zeros) = host().and_then(|h| h.object_zeros()) else {
+        debug_assert!(false, "an unzeroed copy with no buffer of zeros");
+        return;
+    };
     let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     sends.sends.push(OwnedSend {
         copy: copy.clone(),
@@ -6343,7 +6354,7 @@ mod snapshot_pool_tests {
 
 #[cfg(test)]
 mod unzeroed_tests {
-    use super::tail_zeros;
+    use super::{send_zeros, tail_zeros};
 
     /// An unzeroed copy's buffer is its object's bytes on 64 KiB: its first
     /// send writes the title's bytes and zeros over all the rest.
@@ -6361,6 +6372,21 @@ mod unzeroed_tests {
         assert_eq!(tail_zeros(0, LINE), LINE);
         assert_eq!(tail_zeros(0, 1 << 20), 1 << 20);
         assert!(tail_zeros(0, crate::heaps::COPIES_MOST) <= crate::heaps::COPIES_MOST);
+    }
+
+    /// Only an unzeroed copy's first send carries zeros, and those end its
+    /// title's bytes at the buffer's end; a close's send or a committed
+    /// copy's carries none.
+    #[test]
+    fn only_an_unzeroed_first_send_carries_zeros() {
+        const LINE: u64 = 1 << 16;
+        for len in [1, LINE - 1, LINE, 3 * LINE + 17] {
+            let width = len.next_multiple_of(LINE);
+            assert_eq!(len + send_zeros(true, true, len, width), width, "len {len}");
+            assert_eq!(send_zeros(false, true, len, width), 0, "len {len}");
+            assert_eq!(send_zeros(true, false, len, width), 0, "len {len}");
+            assert_eq!(send_zeros(false, false, len, width), 0, "len {len}");
+        }
     }
 }
 

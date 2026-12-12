@@ -462,9 +462,59 @@ fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<C
     spans
 }
 
+/// The zeros an owned send of `len` of the title's bytes carries after
+/// them (`crate::shadow`'s `OwnedSend::zeros`), as the copy from the buffer
+/// of zeros: where in the copy it starts and how many bytes, never past
+/// that buffer's end. None for a send with no zeros.
+fn zero_tail(len: u64, zeros: u64) -> Option<(u64, u64)> {
+    (zeros != 0).then(|| (len, zeros.min(crate::heaps::COPIES_MOST)))
+}
+
 #[cfg(test)]
 mod copy_span_tests {
-    use super::copy_spans;
+    use super::{copy_spans, zero_tail};
+
+    /// An unzeroed copy's first send: its title bytes then zeros over the
+    /// rest, the two covering the buffer. A send with no upload memory:
+    /// zeros over all of it, and a later close's bytes over those. A send
+    /// carrying no zeros adds no copy.
+    #[test]
+    fn zero_tails_follow_the_title_bytes() {
+        const WIDTH: u64 = 16;
+        const TITLE: usize = 0;
+        const ZEROS: usize = 1;
+        // (destination, title bytes, zeros) in send order.
+        let sends = [(0, 5, WIDTH - 5), (1, 0, WIDTH), (1, 7, 0), (2, WIDTH, 0)];
+        // (destination, source, at, len), as small_send builds them.
+        let mut copies = Vec::new();
+        for &(to, len, zeros) in &sends {
+            copies.push((to, TITLE, 0, len));
+            if let Some((at, len)) = zero_tail(len, zeros) {
+                copies.push((to, ZEROS, at, len));
+            }
+        }
+        assert_eq!(copies.iter().filter(|c| c.1 == ZEROS).count(), 2);
+        let mut actual = [[None; WIDTH as usize]; 3];
+        for span in copy_spans(copies.iter().map(|&(to, _, at, len)| (to, at, len))) {
+            let (to, from, ..) = copies[span.copy];
+            for pos in span.from..span.to {
+                assert!(actual[to][pos as usize].replace(from).is_none());
+            }
+        }
+        let expect = |to: usize, pos: u64| match to {
+            0 if pos < 5 => TITLE,
+            1 if pos < 7 => TITLE,
+            2 => TITLE,
+            _ => ZEROS,
+        };
+        for (to, buffer) in actual.iter().enumerate() {
+            for (pos, from) in buffer.iter().enumerate() {
+                assert_eq!(*from, Some(expect(to, pos as u64)), "buffer {to} byte {pos}");
+            }
+        }
+        assert_eq!(zero_tail(0, 0), None);
+        assert_eq!(zero_tail(9, 2 * crate::heaps::COPIES_MOST), Some((9, crate::heaps::COPIES_MOST)));
+    }
 
     #[test]
     fn batches_match_uploads_applied_in_order() {
@@ -7259,18 +7309,11 @@ impl Host {
                 // title's bytes do not cover, in the same send and after them,
                 // so that its bytes at the first read are a committed one's.
                 // Never past the zero buffer's end (a copy is at most its size).
-                if send.zeros != 0 {
+                if let Some((at, len)) = zero_tail(send.len, send.zeros) {
                     let zeros = self.object_zeros();
                     debug_assert!(zeros.is_some() && send.zeros <= crate::heaps::COPIES_MOST);
                     if let Some(zeros) = zeros {
-                        copies.push(CopyUp {
-                            class,
-                            to: &send.copy.buffer,
-                            from: zeros,
-                            offset: 0,
-                            at: send.len,
-                            len: send.zeros.min(crate::heaps::COPIES_MOST),
-                        });
+                        copies.push(CopyUp { class, to: &send.copy.buffer, from: zeros, offset: 0, at, len });
                     }
                 }
             }
