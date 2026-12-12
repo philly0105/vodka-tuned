@@ -2800,6 +2800,244 @@ static BUDGET_SPENT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::ato
 /// all.
 static CLAMP_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// List budgets made ahead ([`HostList::budget`]). Made where a list first
+/// clamps, a budget is two committed buffers made on a translator; at a
+/// world's entry hundreds of lists clamp for the first time at once while
+/// other threads make heaps, and every making queues on one lock in the
+/// driver (up to 70 ms each). A thread of its own (`larp-budgets`,
+/// [`keep_budgets`]) makes them at the first host list and again when no
+/// list took one for a while; a list takes one where it would have made it.
+/// The pair is the list's for its life, as one made by the list.
+static BUDGETS: Stock<BudgetSpare> = Stock::new();
+
+/// The budgets made at the first host list ([`BUDGETS`]), and made up to
+/// again once the stock fell below [`BUDGETS_KEEP`].
+const BUDGETS_FIRST: usize = 320;
+/// Below it the stock is made up again, one pair at a time and only while
+/// no list took one for [`BUDGETS_QUIET_MS`]: never in a world's entry.
+const BUDGETS_KEEP: usize = 64;
+const BUDGETS_QUIET_MS: u64 = 1_000;
+/// Between two pairs made up again.
+const BUDGETS_PACE_MS: u64 = 4;
+/// After a making that failed.
+const BUDGETS_RETRY_MS: u64 = 5_000;
+
+/// A list budget made ahead: the mapped words with their address (as
+/// [`HostList::budget`] keeps them), and the card's copy if it was made.
+struct BudgetSpare {
+    shared: (ID3D12Resource, usize),
+    card: Option<ID3D12Resource>,
+}
+
+// SAFETY: buffers no list holds yet, and an address into the first one's
+// mapping, handed whole to one list.
+unsafe impl Send for BudgetSpare {}
+
+/// Spares for lists to take ([`BUDGETS`]), with what was taken and made
+/// where needed, for the card memory summary ([`budgets_summary`]).
+struct Stock<T> {
+    spares: Mutex<Vec<T>>,
+    /// Told at every take (the maker waits on it).
+    taken_one: std::sync::Condvar,
+    /// Since the start: spares taken, budgets made by their list.
+    taken: AtomicU64,
+    inline: AtomicU64,
+    /// The fewest spares left after a take since the last summary.
+    lowest: std::sync::atomic::AtomicUsize,
+    /// [`now_ms`] at the last take, found or not.
+    last_take_ms: AtomicU64,
+    /// Once made full the first time: from then an empty stock is said
+    /// (once).
+    filled: std::sync::atomic::AtomicBool,
+    dry_said: std::sync::atomic::AtomicBool,
+}
+
+impl<T> Stock<T> {
+    const fn new() -> Self {
+        Self {
+            spares: Mutex::new(Vec::new()),
+            taken_one: std::sync::Condvar::new(),
+            taken: AtomicU64::new(0),
+            inline: AtomicU64::new(0),
+            lowest: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            last_take_ms: AtomicU64::new(0),
+            filled: std::sync::atomic::AtomicBool::new(false),
+            dry_said: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn spares(&self) -> std::sync::MutexGuard<'_, Vec<T>> {
+        self.spares.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn len(&self) -> usize {
+        self.spares().len()
+    }
+
+    /// The lock is held only to push: never across a driver call.
+    fn push(&self, spare: T) {
+        self.spares().push(spare);
+    }
+
+    /// One spare if there is one, the lock held only to pop it.
+    fn take(&self) -> Option<T> {
+        let (spare, left) = {
+            let mut spares = self.spares();
+            let spare = spares.pop();
+            (spare, spares.len())
+        };
+        self.last_take_ms.store(now_ms(), Ordering::Relaxed);
+        self.lowest.fetch_min(left, Ordering::Relaxed);
+        self.taken_one.notify_one();
+        if spare.is_some() {
+            self.taken.fetch_add(1, Ordering::Relaxed);
+        } else if self.filled.load(Ordering::Relaxed)
+            && !self.dry_said.swap(true, Ordering::Relaxed)
+        {
+            let taken = self.taken.load(Ordering::Relaxed);
+            tracing::info!("list budgets: the stock ran dry after {taken} taken");
+        }
+        spare
+    }
+
+    /// A budget made by its list, with no spare.
+    fn made_inline(&self) {
+        self.inline.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Milliseconds since the last take.
+    fn quiet_ms(&self) -> u64 {
+        now_ms().saturating_sub(self.last_take_ms.load(Ordering::Relaxed))
+    }
+
+    /// Until a take or `ms` pass.
+    fn wait(&self, ms: u64) {
+        let spares = self.spares();
+        let _ = self
+            .taken_one
+            .wait_timeout(spares, std::time::Duration::from_millis(ms));
+    }
+
+    /// Taken and made by their list since the start, in stock now, and the
+    /// fewest left after a take since the last summary (begun again).
+    fn summary(&self) -> String {
+        let len = self.len();
+        let lowest = self.lowest.swap(len, Ordering::Relaxed).min(len);
+        format!(
+            "taken {} inline {} in stock {len} lowest {lowest}",
+            self.taken.load(Ordering::Relaxed),
+            self.inline.load(Ordering::Relaxed)
+        )
+    }
+}
+
+/// For the card memory summary (`crate::cardmem`): list budgets taken from
+/// the stock and made by their list since the start, the spares in stock,
+/// and the fewest since the last summary ([`BUDGETS`]).
+pub(crate) fn budgets_summary() -> String {
+    BUDGETS.summary()
+}
+
+/// What the budgets' maker does next ([`keep_budgets`]).
+#[derive(Debug, PartialEq)]
+enum Refill {
+    /// Waits for a take.
+    Idle,
+    /// Waits this many ms for no take to come for [`BUDGETS_QUIET_MS`].
+    Hold(u64),
+    /// Makes one pair.
+    Make,
+}
+
+/// With `len` spares, a making up begun if `refilling`, and `quiet_ms`
+/// since the last take: up to [`BUDGETS_FIRST`] once below
+/// [`BUDGETS_KEEP`], only while quiet.
+fn refill_next(len: usize, refilling: bool, quiet_ms: u64) -> Refill {
+    if len >= BUDGETS_FIRST || (!refilling && len >= BUDGETS_KEEP) {
+        Refill::Idle
+    } else if quiet_ms < BUDGETS_QUIET_MS {
+        Refill::Hold(BUDGETS_QUIET_MS - quiet_ms)
+    } else {
+        Refill::Make
+    }
+}
+
+/// A budget pair as [`HostList::budget`] makes one: none with no mapped
+/// words; with no card copy, the list makes its own.
+fn make_spare(host: &Host) -> Option<BudgetSpare> {
+    let (buffer, data) = host.shared_buffer(Pool::Bind, 256)?;
+    let card = host.uav_buffer(Pool::Bind, 256);
+    if let Some(card) = &card {
+        name(card, || "indirect budget".to_owned());
+    }
+    Some(BudgetSpare { shared: (buffer, data as usize), card })
+}
+
+/// Starts the budgets' maker once, at the first host list.
+#[cfg(not(test))]
+fn start_budgets() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("larp-budgets".into())
+            .spawn(|| {
+                if let Some(host) = host() {
+                    keep_budgets(host);
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "list budgets: no thread to make them ahead; lists make their own");
+        }
+    });
+}
+
+/// The budgets' maker ([`BUDGETS`]): [`BUDGETS_FIRST`] at once, then made
+/// up as [`refill_next`] says. No lock is held while it makes.
+#[cfg_attr(test, allow(dead_code))]
+fn keep_budgets(host: &'static Host) {
+    fn failed() {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!("list budgets: one made ahead failed; lists make their own until one is made");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(BUDGETS_RETRY_MS));
+    }
+    let stock = &BUDGETS;
+    let started = std::time::Instant::now();
+    let (mut made, mut longest_us) = (0usize, 0u64);
+    while stock.len() < BUDGETS_FIRST {
+        let one = std::time::Instant::now();
+        let Some(spare) = make_spare(host) else {
+            failed();
+            continue;
+        };
+        longest_us = longest_us.max(one.elapsed().as_micros() as u64);
+        made += 1;
+        stock.push(spare);
+    }
+    stock.filled.store(true, Ordering::Relaxed);
+    tracing::info!(
+        "list budgets: {made} made ahead in {} ms (longest {longest_us} us)",
+        started.elapsed().as_millis()
+    );
+    let mut refilling = false;
+    loop {
+        let next = refill_next(stock.len(), refilling, stock.quiet_ms());
+        refilling = next != Refill::Idle;
+        match next {
+            Refill::Idle => stock.wait(1_000),
+            Refill::Hold(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+            Refill::Make => match make_spare(host) {
+                Some(spare) => {
+                    stock.push(spare);
+                    std::thread::sleep(std::time::Duration::from_millis(BUDGETS_PACE_MS));
+                }
+                None => failed(),
+            },
+        }
+    }
+}
+
 /// Whether each list of a submission runs and is timed on its own, slow
 /// ones logged with their commands (`LARP_GPU_TIMING`, diagnostics
 /// builds; the commands are noted with `LARP_D3D12_DRED` on).
@@ -6961,6 +7199,9 @@ impl Host {
     #[track_caller]
     fn counted_list(&self, open: bool, compute: bool) -> windows::core::Result<HostList> {
         crate::made::at("host list", 0);
+        // The list budgets' maker, from the first host list on.
+        #[cfg(not(test))]
+        start_budgets();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -12812,22 +13053,49 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
-        /// A budget buffer made at its first use, said when the making took
-        /// 2 ms or more. Expected silent in a release build: the slow ones
-        /// seen at a world's entry were made on translators through
-        /// `crate::indirect::record_check`, a diagnostics check.
-        fn made_late(which: &str, started: std::time::Instant) {
+        self.budget_from(&BUDGETS)
+    }
+
+    /// [`HostList::budget`], its first one taken from `stock` if it holds
+    /// one, else made here.
+    fn budget_from(&self, stock: &Stock<BudgetSpare>) -> Option<u64> {
+        /// A budget buffer made by its list at its first use (the stock
+        /// empty, or the spare with no card copy), said when the making
+        /// took 2 ms or more. Release builds made hundreds of them on
+        /// translators at a world's entry, queued on the driver's lock
+        /// behind heaps made at once.
+        fn made_late(which: &str, stock: &str, started: std::time::Instant) {
             let elapsed_us = started.elapsed().as_micros() as u64;
             if elapsed_us >= 2_000 {
-                tracing::info!(which, elapsed_us, thread = %crate::stall::this_thread(), "list budget: made late");
+                tracing::info!(which, stock, elapsed_us, thread = %crate::stall::this_thread(), "list budget: made late");
             }
         }
+        let mut from_stock = false;
         let (buffer, data) = self
             .budget
             .get_or_init(|| {
+                // Every host list casts to the seventh list (`make_list`),
+                // so to the second: with no second the spare's card copy
+                // would go unused, so none is taken.
+                let spare = if self.list.cast::<ID3D12GraphicsCommandList2>().is_ok() {
+                    stock.take()
+                } else {
+                    None
+                };
+                if let Some(BudgetSpare { shared, card }) = spare {
+                    from_stock = true;
+                    if let Some(card) = card {
+                        // Unset: the card's copy is first set below, once
+                        // this is.
+                        let set = self.card_budget.set(Some(card));
+                        debug_assert!(set.is_ok(), "a list's card budget set before its budget");
+                    }
+                    return Some(shared);
+                }
+                stock.made_inline();
                 let started = std::time::Instant::now();
                 let made = host()?.shared_buffer(Pool::Bind, 256);
-                made_late("shared", started);
+                made_late("shared", "empty", started);
                 let (b, d) = made?;
                 Some((b, d as usize))
             })
@@ -12837,7 +13105,7 @@ impl HostList {
             .get_or_init(|| {
                 let started = std::time::Instant::now();
                 let made = self.make_card_budget();
-                made_late("card", started);
+                made_late("card", if from_stock { "no card copy" } else { "empty" }, started);
                 made
             })
             .as_ref();
@@ -12979,15 +13247,31 @@ impl HostList {
         // A piece of a heap of ours (`crate::heaps`): a clamp writes a place
         // of it before the execution it is for fetches there.
         let host = host()?;
-        let buffer = crate::heaps::buffer(
+        // Said when the making took 2 ms or more: on a translator, at a
+        // world's entry, it queues on the driver's lock as the list
+        // budgets did ([`HostList::budget`]).
+        let started = std::time::Instant::now();
+        let placed = crate::heaps::buffer(
             &host.device,
             crate::heaps::Kind::Card,
             Pool::Bind,
             alloc,
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        )
-        .or_else(|| host.uav_buffer(Pool::Bind, alloc))?;
+        );
+        let is_placed = placed.is_some();
+        let made = placed.or_else(|| host.uav_buffer(Pool::Bind, alloc));
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        if elapsed_us >= 2_000 {
+            tracing::info!(
+                alloc,
+                placed = is_placed,
+                elapsed_us,
+                thread = %crate::stall::this_thread(),
+                "list scratch: made late"
+            );
+        }
+        let buffer = made?;
         name(&buffer, || format!("indirect arguments {alloc:#x}"));
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);

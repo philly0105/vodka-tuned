@@ -495,6 +495,9 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         // The heaps of placed buffers (`crate::heaps`) made and released
         // since the last summary, by kind, and why the released ones went.
         heap_churn = %crate::heaps::churn(),
+        // The lists' indirect budgets: taken from those made ahead, or
+        // made by their list (`crate::host::budgets_summary`).
+        list_budgets = %crate::host::budgets_summary(),
         "card memory summary"
     );
 }
