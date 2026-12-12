@@ -43,7 +43,12 @@
 //! empty for the next buffers: made and let go every frame, they would
 //! otherwise make and release a heap at the boundary. When memory use
 //! reaches the target on a tight-budget card, the sweep can release a card
-//! spare that has stayed empty for several seconds. A heap's number stays
+//! spare that has stayed empty for several seconds. Upload heaps
+//! ([`keeps_empties`]) are not released when they empty: a new one is 128
+//! MiB the driver commits and zeroes, 20-110 ms on whichever thread is short
+//! of room, and play released and made them again within seconds. The sweep
+//! lets their empties go instead, one at a time, by age, count and the
+//! machine's free memory ([`upload_release`]). A heap's number stays
 //! its own while it lives (pieces name it); a released
 //! one's number is taken by the next heap made. Releasing is safe once every
 //! piece is free: a buffer's piece is given back when the host destroys the
@@ -78,6 +83,19 @@ const MOST: u64 = 32 << 20;
 const STEP: u64 = 64 << 10;
 /// Let buffers made every frame keep reusing the spare under pressure.
 const SPARE_IDLE_MS: u64 = 5_000;
+
+/// Upload heaps held through play with no age rule ([`upload_release`]):
+/// the most alive at once in any of the lab's runs with one heap made at a
+/// time (heap-11b, heap-12).
+const UPLOAD_KEEP: usize = 6;
+/// How long an empty upload heap stays above [`UPLOAD_KEEP`], or while the
+/// machine's free memory is under [`SOME_RAM`].
+const UPLOAD_IDLE_MS: u64 = 120_000;
+/// The machine's free memory under which empty upload heaps go at once
+/// (but the last), and under which they go after [`UPLOAD_IDLE_MS`]: the
+/// tiers of `crate::host::ram_idle_ms`.
+const LOW_RAM: u64 = 2 << 30;
+const SOME_RAM: u64 = 4 << 30;
 
 /// A heap's size for [`Kind::CardTilesFixed`]. Port of the standalone
 /// fixed-heap sizing of LarpCity PR #5692 (commit `15e0c686`), without the
@@ -200,7 +218,8 @@ struct Heap {
     heap: ID3D12Heap,
     /// Where its bytes are; its size is [`heap_size_of`] its kind.
     runs: Runs,
-    /// When a DEFAULT heap became completely free, cleared on reuse.
+    /// Of [`Kind::Card`] and [`Kind::Upload`]: when it became completely
+    /// free, cleared on reuse.
     empty_since: Option<u64>,
     /// Of [`Kind::Copies`]: the buffers placed over its filling runs, by
     /// offset ([`zero_sent`]), alive until their fill has finished.
@@ -634,7 +653,7 @@ static CHURN: [[AtomicU64; 2]; KINDS] = [const { [const { AtomicU64::new(0) }; 2
 
 /// Bytes of heaps released since the last card memory summary, by why
 /// ([`Why`]).
-static LET_GO: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static LET_GO: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// By kind, since the last card memory summary ([`churn`]): takes that
 /// waited at the gate, waits ended with no heap made for [`HEAP_WAIT_MS`],
@@ -669,6 +688,9 @@ enum Why {
     /// Nothing live, only free and dirty bytes, with another heap empty
     /// ([`let_go`]).
     Dead = 2,
+    /// An upload heap empty past [`upload_release`]'s rule
+    /// ([`trim_idle_uploads`]).
+    IdleUpload = 3,
 }
 
 impl Why {
@@ -677,6 +699,7 @@ impl Why {
             Why::IdleSpare => "idle spare",
             Why::Emptied => "emptied with another empty",
             Why::Dead => "dead",
+            Why::IdleUpload => "idle upload",
         }
     }
 }
@@ -710,7 +733,7 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
 /// wait that sees no heap made for [`HEAP_WAIT_MS`], or lasts
 /// [`HEAP_WAIT_CAP_MS`], makes a heap past the gate, as every take did
 /// before. A heap that empties goes by the rule for empty heaps, as any
-/// other.
+/// other, or stays for the sweep if its kind [`keeps_empties`].
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     // Before the gate, so that its maker holds it across the driver's call
@@ -865,27 +888,47 @@ fn give(kind: Kind, heap: usize, at: u64, len: u64) {
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Whether a heap of `kind` that empties stays, for the sweep to let go
+/// ([`trim_idle_uploads`]), instead of going by the rule ([`let_go`]): upload
+/// heaps only, 128 MiB each and 20-110 ms to make (module comment, "Heaps go
+/// back").
+fn keeps_empties(kind: Kind) -> bool {
+    kind == Kind::Upload
+}
+
+/// Said once: an emptied upload heap kept that the rule would have released.
+static KEPT_SAID: AtomicBool = AtomicBool::new(false);
+
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
-/// "Heaps go back").
+/// "Heaps go back"), or kept if its kind [`keeps_empties`].
 fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
+    let mut first_kept = false;
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.runs.join(at, len);
-        // Only the card's frame heaps are aged for the trim under pressure
-        // (`trim_idle_card_spare`): the other kinds, buffer objects' copies
-        // among them, keep their one empty spare (16 MiB for those) for the
-        // whole run.
-        if kind == Kind::Card && h.runs.empty() {
+        // Only the card's frame heaps and upload heaps are aged, for the
+        // trims (`trim_idle_card_spare`, `trim_idle_uploads`): the other
+        // kinds, buffer objects' copies among them, keep their one empty
+        // spare (16 MiB for those) for the whole run.
+        if matches!(kind, Kind::Card | Kind::Upload) && h.runs.empty() {
             h.empty_since = Some(crate::host::now_ms());
         }
-        release_rule(pool, heap)
+        if keeps_empties(kind) {
+            first_kept = !KEPT_SAID.load(Ordering::Relaxed) && !let_go(&pool.heaps, heap).is_empty();
+            Vec::new()
+        } else {
+            release_rule(pool, heap)
+        }
     };
+    if first_kept && !KEPT_SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!("heaps: keeping emptied upload heaps (keep {UPLOAD_KEEP})");
+    }
     // Dropped outside the lock: the host's release of the heap.
     for h in released {
-        release(kind, Some(h), false);
+        release(kind, Some(h), None);
     }
 }
 
@@ -904,24 +947,23 @@ fn returned(heap: usize, at: u64, len: u64) {
         release_rule(pool, heap)
     };
     for h in released {
-        release(Kind::Copies, Some(h), false);
+        release(Kind::Copies, Some(h), None);
     }
 }
 
 /// A heap taken out of its pool, released: by the rule ([`release_rule`],
-/// empty or dead by its runs) or, with `idle`, as the card's idle spare.
-/// Counted for the card memory summary ([`churn`]), and said when the
-/// driver's release takes [`SLOW_US`] or more.
-fn release(kind: Kind, released: Option<Heap>, idle: bool) {
+/// empty or dead by its runs) or, with `idle`, by a sweep's trim, for that
+/// reason ([`Why::IdleSpare`], [`Why::IdleUpload`]). Counted for the card
+/// memory summary ([`churn`]), and said when the driver's release takes
+/// [`SLOW_US`] or more.
+fn release(kind: Kind, released: Option<Heap>, idle: Option<Why>) {
     if let Some(h) = released {
         debug_assert!(h.runs.filling_bytes == 0 && h.temps.is_empty());
         let size = h.runs.size;
-        let why = if idle {
-            Why::IdleSpare
-        } else if h.runs.empty() {
-            Why::Emptied
-        } else {
-            Why::Dead
+        let why = match idle {
+            Some(why) => why,
+            None if h.runs.empty() => Why::Emptied,
+            None => Why::Dead,
         };
         crate::hostmem::heap_of_pieces_gone(kind.place(), size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
@@ -946,9 +988,10 @@ fn release(kind: Kind, released: Option<Heap>, idle: bool) {
 
 /// For the card memory summary (`crate::cardmem`), begun again: by kind the
 /// heaps made and released since the last, then the MiB released as the
-/// card's idle spare, emptied with another empty, and dead; then by kind
-/// with a gate the takes that waited there, the waits ended with no heap
-/// made and at the cap, and the longest wait.
+/// card's idle spare, emptied with another empty, dead, and as idle upload
+/// heaps; then by kind with a gate the takes that waited there, the waits
+/// ended with no heap made and at the cap, and the longest wait; then the
+/// upload heaps held now and how many of them are empty.
 pub(crate) fn churn() -> String {
     const NAMES: [&str; KINDS] = ["card", "upload", "readback", "shared", "fixed tiles", "copies"];
     let gates = NAMES
@@ -973,8 +1016,16 @@ pub(crate) fn churn() -> String {
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let [idle, emptied, dead] = std::array::from_fn(|i| LET_GO[i].swap(0, Ordering::Relaxed) >> 20);
-    format!("{kinds}; let go {idle} MiB idle spare {emptied} MiB emptied {dead} MiB dead; gate {gates}")
+    let [idle, emptied, dead, idle_upload] = std::array::from_fn(|i| LET_GO[i].swap(0, Ordering::Relaxed) >> 20);
+    let (held, empty) = pools()[Kind::Upload as usize]
+        .heaps
+        .iter()
+        .flatten()
+        .fold((0, 0), |(held, empty), h| (held + 1, empty + usize::from(h.runs.empty())));
+    format!(
+        "{kinds}; let go {idle} MiB idle spare {emptied} MiB emptied {dead} MiB dead {idle_upload} MiB idle upload; \
+         gate {gates}; upload held {held} empty {empty}"
+    )
 }
 
 /// Whether [`zero_finish`] and [`zero_start`] may find work.
@@ -1089,7 +1140,7 @@ pub(crate) fn zero_finish(completed: u64) -> usize {
         released
     };
     for h in released {
-        release(Kind::Copies, Some(h), false);
+        release(Kind::Copies, Some(h), None);
     }
     finished
 }
@@ -1132,7 +1183,52 @@ pub(crate) fn trim_idle_card_spare() {
             .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
             .and_then(Option::take)
     };
-    release(Kind::Card, released, true);
+    release(Kind::Card, released, Some(Why::IdleSpare));
+}
+
+/// The empty upload heap to let go now, if any, of a pool's live heaps,
+/// each as whether it is empty and since when; the machine's free memory
+/// `avail` (`None`: unknown, taken as plenty). The last empty heap is always
+/// kept, and only one empty since a known time goes, the longest empty:
+/// under [`LOW_RAM`] at once; above [`UPLOAD_KEEP`] heaps, or under
+/// [`SOME_RAM`], once empty for [`UPLOAD_IDLE_MS`]; else none.
+fn upload_release(heaps: &[(bool, Option<u64>)], now: u64, avail: Option<u64>) -> Option<usize> {
+    if heaps.iter().filter(|&&(empty, _)| empty).count() < 2 {
+        return None;
+    }
+    let (since, oldest) = heaps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &(empty, since))| Some((since.filter(|_| empty)?, i)))
+        .min()?;
+    let avail = avail.unwrap_or(u64::MAX);
+    if avail < LOW_RAM {
+        return Some(oldest);
+    }
+    let aged = now.saturating_sub(since) >= UPLOAD_IDLE_MS;
+    ((avail < SOME_RAM || heaps.len() > UPLOAD_KEEP) && aged).then_some(oldest)
+}
+
+/// Once a second (the host's sweep): releases at most one empty upload heap
+/// by [`upload_release`]. The pool lock covers the choice and the removal,
+/// so a racing take either cuts from the heap (and clears its age) first or
+/// finds it gone.
+pub(crate) fn trim_idle_uploads() {
+    // Before the lock: a call into the system.
+    let avail = crate::host::available_physical_ram();
+    let now = crate::host::now_ms();
+    let released = {
+        let mut pools = pools();
+        let pool = &mut pools[Kind::Upload as usize];
+        let (numbers, heaps): (Vec<usize>, Vec<(bool, Option<u64>)>) = pool
+            .heaps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| h.as_ref().map(|h| (i, (h.runs.empty(), h.empty_since))))
+            .unzip();
+        upload_release(&heaps, now, avail).and_then(|j| pool.heaps[numbers[j]].take())
+    };
+    release(Kind::Upload, released, Some(Why::IdleUpload));
 }
 
 #[cfg(test)]
@@ -1146,6 +1242,97 @@ mod tests {
         assert!(!spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS - 1));
         assert!(spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS));
         assert!(!spare_idle(Some(6_001), 6_001));
+    }
+
+    #[test]
+    fn only_upload_heaps_are_kept_when_they_empty() {
+        for kind in ALL {
+            assert_eq!(keeps_empties(kind), kind == Kind::Upload, "kind {}", kind as usize);
+        }
+    }
+
+    const GIB: u64 = 1 << 30;
+    const HOUR: u64 = 3_600_000;
+
+    #[test]
+    fn the_last_empty_upload_heap_is_always_kept() {
+        let now = 10 * HOUR;
+        let shapes: [&[(bool, Option<u64>)]; 4] = [
+            &[],
+            &[(false, None), (false, None)],
+            &[(true, Some(0)), (false, None), (false, None)],
+            &[(false, None); 9],
+        ];
+        for heaps in shapes {
+            for avail in [None, Some(GIB), Some(3 * GIB), Some(16 * GIB)] {
+                for now in [0, UPLOAD_IDLE_MS, now] {
+                    assert_eq!(upload_release(heaps, now, avail), None, "{heaps:?} {avail:?} {now}");
+                }
+            }
+        }
+        // Nine held, one of them empty: still kept.
+        let mut nine = vec![(false, None); 9];
+        nine[4] = (true, Some(0));
+        assert_eq!(upload_release(&nine, now, Some(GIB)), None);
+    }
+
+    #[test]
+    fn up_to_the_keep_with_plenty_of_memory_nothing_goes() {
+        let heaps = [(true, Some(0)), (true, Some(0)), (false, None), (false, None), (false, None), (true, Some(5))];
+        assert_eq!(heaps.len(), UPLOAD_KEEP);
+        for avail in [None, Some(SOME_RAM), Some(16 * GIB)] {
+            assert_eq!(upload_release(&heaps, 10 * HOUR, avail), None);
+            assert_eq!(upload_release(&heaps[..2], 10 * HOUR, avail), None);
+        }
+    }
+
+    #[test]
+    fn above_the_keep_the_longest_empty_goes_once_idle() {
+        let avail = Some(16 * GIB);
+        // Eight held: live ones, and empties since 3_000, 1_000 and 2_000.
+        let heaps = [
+            (false, None),
+            (true, Some(3_000)),
+            (false, None),
+            (true, Some(1_000)),
+            (false, None),
+            (true, Some(2_000)),
+            (false, None),
+            (false, None),
+        ];
+        assert!(heaps.len() > UPLOAD_KEEP);
+        assert_eq!(upload_release(&heaps, 1_000 + UPLOAD_IDLE_MS - 1, avail), None);
+        assert_eq!(upload_release(&heaps, 1_000 + UPLOAD_IDLE_MS, avail), Some(3));
+        assert_eq!(upload_release(&heaps, 10 * HOUR, avail), Some(3));
+        assert_eq!(upload_release(&heaps, 10 * HOUR, None), Some(3));
+        // Never a heap with a live piece, whatever its age says.
+        let live_old = [(false, Some(0)), (true, Some(5_000)), (true, Some(6_000)), (false, None), (false, None), (false, None), (false, None)];
+        assert_eq!(upload_release(&live_old, 10 * HOUR, avail), Some(1));
+        assert_eq!(upload_release(&live_old, 10 * HOUR, Some(GIB)), Some(1));
+    }
+
+    #[test]
+    fn under_some_memory_empties_go_once_idle_and_under_little_at_once() {
+        let heaps = [(true, Some(2_000)), (false, None), (true, Some(1_000))];
+        let some = Some(3 * GIB);
+        assert_eq!(upload_release(&heaps, 1_000, some), None);
+        assert_eq!(upload_release(&heaps, 1_000 + UPLOAD_IDLE_MS - 1, some), None);
+        assert_eq!(upload_release(&heaps, 1_000 + UPLOAD_IDLE_MS, some), Some(2));
+        // Under LOW_RAM: at once, even at age 0.
+        assert_eq!(upload_release(&heaps, 1_000, Some(GIB)), Some(2));
+        assert_eq!(upload_release(&heaps, 1_000, Some(LOW_RAM - 1)), Some(2));
+        assert_eq!(upload_release(&heaps, 1_000, Some(LOW_RAM)), None);
+        assert_eq!(upload_release(&heaps, 1_000 + UPLOAD_IDLE_MS, Some(SOME_RAM)), None);
+    }
+
+    #[test]
+    fn an_empty_upload_heap_of_no_known_age_is_never_chosen() {
+        let heaps = [(true, None), (true, Some(1_000)), (true, None)];
+        assert_eq!(upload_release(&heaps, 0, Some(GIB)), Some(1));
+        let ageless = [(true, None), (true, None), (false, Some(0)), (false, None), (false, None), (false, None), (false, None)];
+        for avail in [None, Some(GIB), Some(3 * GIB)] {
+            assert_eq!(upload_release(&ageless, 10 * HOUR, avail), None);
+        }
     }
 
     #[test]
