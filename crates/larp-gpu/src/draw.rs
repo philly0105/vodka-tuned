@@ -4707,6 +4707,8 @@ impl State {
                 copies = spans.len(),
                 new_copies,
                 suppressed = held.unwrap_or(0),
+                // The thread that ran the pass.
+                thread = %crate::stall::this_thread(),
                 "heap buffer views: {}",
                 if all { "full scan" } else { "slow pass" }
             );

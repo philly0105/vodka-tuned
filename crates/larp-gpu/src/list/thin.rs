@@ -577,16 +577,20 @@ impl Recording {
     }
 
     fn run_guarded(self: &Arc<Self>) {
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run())).is_err() {
-            crate::host::fail(format_args!("a thread that translates lists panicked"));
+        let started = std::time::Instant::now();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run())) {
+            Ok(calls) => long_translation(started, calls),
+            Err(_) => crate::host::fail(format_args!("a thread that translates lists panicked")),
         }
     }
 
-    /// Translates what there is. Combines recording the previous chunk's
-    /// completion with popping the next chunk under a single `self.inner` lock.
-    fn run(self: &Arc<Self>) {
+    /// Translates what there is, and says how many calls it made.
+    /// Combines recording the previous chunk's completion with popping the
+    /// next chunk under a single `self.inner` lock.
+    fn run(self: &Arc<Self>) -> u64 {
         let mut prev: Option<(Vec<u64>, bool)> = None;
         let mut back: This = std::ptr::null();
+        let mut made = 0u64;
         loop {
             let (chunk, wake_done) = {
                 let mut inner = held(&self.inner);
@@ -609,7 +613,7 @@ impl Recording {
                             release_refs(refs);
                         }
                         let Some(next_chunk) = next_chunk else {
-                            return;
+                            return made;
                         };
                         prev = Some((next_chunk, false));
                         // Re-enter with `next_chunk` already popped below.
@@ -624,7 +628,7 @@ impl Recording {
                             if wake {
                                 self.moved.notify_all();
                             }
-                            return;
+                            return made;
                         }
                         (next_chunk.unwrap(), wake)
                     }
@@ -636,7 +640,7 @@ impl Recording {
                         if wake {
                             self.moved.notify_all();
                         }
-                        return;
+                        return made;
                     };
                     if inner.back == 0 {
                         let b = back_list(self.kind) as usize;
@@ -651,7 +655,8 @@ impl Recording {
                 self.moved.notify_all();
             }
             // (A global table is read under [`reading`], at each draw.)
-            let (_calls, closed) = translate(back, &chunk, &self.abandoned);
+            let (calls, closed) = translate(back, &chunk, &self.abandoned);
+            made += calls;
             prev = Some((chunk, closed));
         }
     }
@@ -682,6 +687,41 @@ impl Drop for Recording {
         }
     }
 }
+
+/// A recording's translation of `calls` calls begun at `started` ([`Recording::run`]),
+/// said when it took 50 ms or more: on a thread of ours, or inline on a title
+/// thread (the submitting one, or one that waits for its list's calls). At most
+/// [`LONG_PER_SECOND`] lines a second; the rest are counted into the next line.
+fn long_translation(started: std::time::Instant, calls: u64) {
+    let elapsed = started.elapsed();
+    if elapsed < std::time::Duration::from_millis(50) {
+        return;
+    }
+    static SECOND: AtomicU64 = AtomicU64::new(0);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    static HELD: AtomicU64 = AtomicU64::new(0);
+    // Two threads at a second's turn may both begin it again: a line more or
+    // less, never a line lost from the counts.
+    let second = crate::host::now_ms() / 1000;
+    if SECOND.swap(second, Relaxed) != second {
+        SAID.store(0, Relaxed);
+    }
+    if SAID.fetch_add(1, Relaxed) >= LONG_PER_SECOND {
+        HELD.fetch_add(1, Relaxed);
+        return;
+    }
+    tracing::info!(
+        elapsed_ms = format_args!("{:.1}", elapsed.as_secs_f64() * 1e3),
+        thread = %crate::stall::this_thread(),
+        inline = !TRANSLATOR.get(),
+        calls,
+        suppressed = HELD.swap(0, Relaxed),
+        "thin list: a long translation"
+    );
+}
+
+/// The most [`long_translation`] lines a second.
+const LONG_PER_SECOND: u64 = 8;
 
 /// A list of ours, closed (opened by its stream's first call, a reset).
 fn back_list(kind: u32) -> This {

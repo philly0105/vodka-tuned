@@ -453,6 +453,44 @@ static ZEROS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// piece comes back, recomputed under the lock by [`zero_finish`].
 static ZERO_WORK: AtomicBool = AtomicBool::new(false);
 
+/// Heaps being made by the driver now, of any kind ([`take`]).
+static MAKING: AtomicU32 = AtomicU32::new(0);
+
+/// By kind, since the last card memory summary ([`churn`]): heaps made and
+/// heaps released.
+static CHURN: [[AtomicU64; 2]; KINDS] = [const { [const { AtomicU64::new(0) }; 2] }; KINDS];
+
+/// Bytes of heaps released since the last card memory summary, by why
+/// ([`Why`]).
+static LET_GO: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Why a heap was released.
+#[derive(Debug, Clone, Copy)]
+enum Why {
+    /// The card's spare, empty for [`SPARE_IDLE_MS`] under pressure
+    /// ([`trim_idle_card_spare`]).
+    IdleSpare = 0,
+    /// Every piece free, with another heap of its kind empty ([`let_go`]).
+    Emptied = 1,
+    /// Nothing live, only free and dirty bytes, with another heap empty
+    /// ([`let_go`]).
+    Dead = 2,
+}
+
+impl Why {
+    fn says(self) -> &'static str {
+        match self {
+            Why::IdleSpare => "idle spare",
+            Why::Emptied => "emptied with another empty",
+            Why::Dead => "dead",
+        }
+    }
+}
+
+/// The driver's calls of this many microseconds or more are said ([`take`],
+/// [`release`]).
+const SLOW_US: u64 = 2_000;
+
 fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -472,7 +510,9 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
 /// that empties goes by the rule for empty heaps, as any other.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    {
+    // The heaps of the kind there were before this one, for the line said
+    // of a slow making.
+    let before = {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let fullest = pool
@@ -494,7 +534,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         if pool.refused {
             return None;
         }
-    }
+        pool.heaps.iter().flatten().count()
+    };
     let size = heap_size_of(kind);
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
@@ -515,8 +556,31 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
     let mut heap: Option<ID3D12Heap> = None;
+    // Timed for the hitch line (on any thread) and said when slow: several
+    // takes short of room at once each make a heap, and at a world's entry
+    // the stack dumps found eleven such calls queued on one lock in the
+    // driver. `in_flight` counts the others being made when this one began.
+    let in_flight = MAKING.fetch_add(1, Ordering::Relaxed);
+    let started = std::time::Instant::now();
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let elapsed_us = started.elapsed().as_micros() as u64;
+    MAKING.fetch_sub(1, Ordering::Relaxed);
+    crate::host::note_hitch_us(crate::host::HITCH_HEAP_MADE, elapsed_us);
+    if made.is_ok() && heap.is_some() {
+        CHURN[kind as usize][0].fetch_add(1, Ordering::Relaxed);
+        if elapsed_us >= SLOW_US {
+            tracing::info!(
+                kind = ?kind,
+                size_mb = size >> 20,
+                elapsed_us,
+                thread = %crate::stall::this_thread(),
+                in_flight,
+                before,
+                "heaps: made a heap"
+            );
+        }
+    }
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
@@ -585,7 +649,7 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
     };
     // Dropped outside the lock: the host's release of the heap.
     for h in released {
-        release(kind, Some(h));
+        release(kind, Some(h), false);
     }
 }
 
@@ -604,18 +668,61 @@ fn returned(heap: usize, at: u64, len: u64) {
         release_rule(pool, heap)
     };
     for h in released {
-        release(Kind::Copies, Some(h));
+        release(Kind::Copies, Some(h), false);
     }
 }
 
-fn release(kind: Kind, released: Option<Heap>) {
+/// A heap taken out of its pool, released: by the rule ([`release_rule`],
+/// empty or dead by its runs) or, with `idle`, as the card's idle spare.
+/// Counted for the card memory summary ([`churn`]), and said when the
+/// driver's release takes [`SLOW_US`] or more.
+fn release(kind: Kind, released: Option<Heap>, idle: bool) {
     if let Some(h) = released {
         debug_assert!(h.runs.filling_bytes == 0 && h.temps.is_empty());
-        crate::hostmem::heap_of_pieces_gone(kind.place(), h.runs.size);
+        let size = h.runs.size;
+        let why = if idle {
+            Why::IdleSpare
+        } else if h.runs.empty() {
+            Why::Emptied
+        } else {
+            Why::Dead
+        };
+        crate::hostmem::heap_of_pieces_gone(kind.place(), size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         ZEROS[4].fetch_add(h.runs.dirty_bytes, Ordering::Relaxed);
+        CHURN[kind as usize][1].fetch_add(1, Ordering::Relaxed);
+        LET_GO[why as usize].fetch_add(size, Ordering::Relaxed);
+        let started = std::time::Instant::now();
         drop(h);
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        if elapsed_us >= SLOW_US {
+            tracing::info!(
+                kind = ?kind,
+                size_mb = size >> 20,
+                elapsed_us,
+                thread = %crate::stall::this_thread(),
+                why = why.says(),
+                "heaps: let a heap go"
+            );
+        }
     }
+}
+
+/// For the card memory summary (`crate::cardmem`), begun again: by kind the
+/// heaps made and released since the last, then the MiB released as the
+/// card's idle spare, emptied with another empty, and dead.
+pub(crate) fn churn() -> String {
+    const NAMES: [&str; KINDS] = ["card", "upload", "readback", "shared", "fixed tiles", "copies"];
+    let kinds = NAMES
+        .iter()
+        .zip(&CHURN)
+        .map(|(name, [made, gone])| {
+            format!("{name} +{} -{}", made.swap(0, Ordering::Relaxed), gone.swap(0, Ordering::Relaxed))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let [idle, emptied, dead] = std::array::from_fn(|i| LET_GO[i].swap(0, Ordering::Relaxed) >> 20);
+    format!("{kinds}; let go {idle} MiB idle spare {emptied} MiB emptied {dead} MiB dead")
 }
 
 /// Whether [`zero_finish`] and [`zero_start`] may find work.
@@ -730,7 +837,7 @@ pub(crate) fn zero_finish(completed: u64) -> usize {
         released
     };
     for h in released {
-        release(Kind::Copies, Some(h));
+        release(Kind::Copies, Some(h), false);
     }
     finished
 }
@@ -773,7 +880,7 @@ pub(crate) fn trim_idle_card_spare() {
             .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
             .and_then(Option::take)
     };
-    release(Kind::Card, released);
+    release(Kind::Card, released, true);
 }
 
 #[cfg(test)]

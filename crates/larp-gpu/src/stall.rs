@@ -335,6 +335,15 @@ fn name_of(thread: u32) -> String {
     }
 }
 
+/// This thread as the lines here name one: its number and the name it was
+/// given, for the timing lines of other modules. Opens a handle: for lines
+/// already said rarely, not for every call.
+pub(crate) fn this_thread() -> String {
+    // SAFETY: a plain call.
+    let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    format!("{id} \"{}\"", name_of(id))
+}
+
 /// Says what every thread with a slot is waiting for, and the locks'
 /// state, under `why`.
 pub(crate) fn say(why: &str) {

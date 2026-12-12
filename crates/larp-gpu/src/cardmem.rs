@@ -492,6 +492,9 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         // Host copies placed in heaps of their own class (`crate::ownedslab`),
         // then buffer objects' copies.
         slabs = %slabs,
+        // The heaps of placed buffers (`crate::heaps`) made and released
+        // since the last summary, by kind, and why the released ones went.
+        heap_churn = %crate::heaps::churn(),
         "card memory summary"
     );
 }

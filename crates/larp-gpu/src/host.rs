@@ -1706,7 +1706,9 @@ const HITCH_ZERO: usize = 20;
 const HITCH_ZERO_FINISH: usize = 21;
 const HITCH_ZERO_START: usize = 22;
 const HITCH_SENDS: usize = 23;
-const HITCH_SLOTS: usize = HITCH_SENDS + 1;
+// The driver's heap creations of `crate::heaps`, on any thread.
+pub(crate) const HITCH_HEAP_MADE: usize = 24;
+const HITCH_SLOTS: usize = HITCH_HEAP_MADE + 1;
 static HITCH_US: [std::sync::atomic::AtomicU64; HITCH_SLOTS] = [const { std::sync::atomic::AtomicU64::new(0) }; HITCH_SLOTS];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -12810,14 +12812,35 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
+        /// A budget buffer made at its first use, said when the making took
+        /// 2 ms or more. Expected silent in a release build: the slow ones
+        /// seen at a world's entry were made on translators through
+        /// `crate::indirect::record_check`, a diagnostics check.
+        fn made_late(which: &str, started: std::time::Instant) {
+            let elapsed_us = started.elapsed().as_micros() as u64;
+            if elapsed_us >= 2_000 {
+                tracing::info!(which, elapsed_us, thread = %crate::stall::this_thread(), "list budget: made late");
+            }
+        }
         let (buffer, data) = self
             .budget
             .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(Pool::Bind, 256)?;
+                let started = std::time::Instant::now();
+                let made = host()?.shared_buffer(Pool::Bind, 256);
+                made_late("shared", started);
+                let (b, d) = made?;
                 Some((b, d as usize))
             })
             .as_ref()?;
-        let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
+        let card = self
+            .card_budget
+            .get_or_init(|| {
+                let started = std::time::Instant::now();
+                let made = self.make_card_budget();
+                made_late("card", started);
+                made
+            })
+            .as_ref();
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
@@ -14509,6 +14532,7 @@ impl Meter {
                     zero_finish_ms = format_args!("{:.1}", h_us[HITCH_ZERO_FINISH] as f64 / 1e3),
                     zero_start_ms = format_args!("{:.1}", h_us[HITCH_ZERO_START] as f64 / 1e3),
                     sends_ms = format_args!("{:.1}", h_us[HITCH_SENDS] as f64 / 1e3),
+                    heap_made_ms = format_args!("{:.1}", h_us[HITCH_HEAP_MADE] as f64 / 1e3),
                     draws = frame_draws,
                     making = crate::pipeline::making(),
                     "hitch: frame interval exceeded threshold"
