@@ -578,8 +578,10 @@ impl Recording {
 
     fn run_guarded(self: &Arc<Self>) {
         let started = std::time::Instant::now();
+        // Its steps' record (`crate::blame`), for the long translation's line.
+        let outer = crate::blame::begin();
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run())) {
-            Ok(calls) => long_translation(started, calls),
+            Ok(calls) => long_translation(started, calls, crate::blame::end(outer)),
             Err(_) => crate::host::fail(format_args!("a thread that translates lists panicked")),
         }
     }
@@ -692,7 +694,11 @@ impl Drop for Recording {
 /// said when it took 50 ms or more: on a thread of ours, or inline on a title
 /// thread (the submitting one, or one that waits for its list's calls). At most
 /// [`LONG_PER_SECOND`] lines a second; the rest are counted into the next line.
-fn long_translation(started: std::time::Instant, calls: u64) {
+/// With where it went (`said`, `crate::blame`): per step `<step>_ms` and
+/// `<step>_n`, each inclusive of the steps nested in it, and `rest_ms`, the
+/// time no outermost step took.
+fn long_translation(started: std::time::Instant, calls: u64, said: crate::blame::Said) {
+    use crate::blame::Step;
     let elapsed = started.elapsed();
     if elapsed < std::time::Duration::from_millis(50) {
         return;
@@ -716,6 +722,31 @@ fn long_translation(started: std::time::Instant, calls: u64) {
         inline = !TRANSLATOR.get(),
         calls,
         suppressed = HELD.swap(0, Relaxed),
+        heap_wait_ms = format_args!("{:.1}", said.ms(Step::HeapWait)),
+        heap_wait_n = said.n(Step::HeapWait),
+        heap_pass_ms = format_args!("{:.1}", said.ms(Step::HeapPass)),
+        heap_pass_n = said.n(Step::HeapPass),
+        copy_ms = format_args!("{:.1}", said.ms(Step::Copy)),
+        copy_n = said.n(Step::Copy),
+        buffer_ms = format_args!("{:.1}", said.ms(Step::Buffer)),
+        buffer_n = said.n(Step::Buffer),
+        budget_ms = format_args!("{:.1}", said.ms(Step::Budget)),
+        budget_n = said.n(Step::Budget),
+        gate_ms = format_args!("{:.1}", said.ms(Step::Gate)),
+        gate_n = said.n(Step::Gate),
+        heap_made_ms = format_args!("{:.1}", said.ms(Step::HeapMade)),
+        heap_made_n = said.n(Step::HeapMade),
+        pso_made_ms = format_args!("{:.1}", said.ms(Step::PsoMade)),
+        pso_made_n = said.n(Step::PsoMade),
+        pso_wait_ms = format_args!("{:.1}", said.ms(Step::PsoWait)),
+        pso_wait_n = said.n(Step::PsoWait),
+        made_lock_ms = format_args!("{:.1}", said.ms(Step::MadeLock)),
+        made_lock_n = said.n(Step::MadeLock),
+        table_lock_ms = format_args!("{:.1}", said.ms(Step::TableLock)),
+        table_lock_n = said.n(Step::TableLock),
+        texture_ms = format_args!("{:.1}", said.ms(Step::Texture)),
+        texture_n = said.n(Step::Texture),
+        rest_ms = format_args!("{:.1}", said.rest_ms(elapsed)),
         "thin list: a long translation"
     );
 }

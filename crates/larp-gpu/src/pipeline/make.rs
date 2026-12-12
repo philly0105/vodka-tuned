@@ -866,6 +866,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else if p.made.get().is_none() {
+        let _blame = crate::blame::time(crate::blame::Step::PsoWait);
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
         let _waiter = DoneWaiter::enter();
         let (lock, done) = &DONE;
@@ -1101,6 +1102,7 @@ fn claim(p: &Pending) -> bool {
 /// title threads made the last ones of world entry, and the "all
 /// made" line after it never came).
 fn make_here(p: &Pending) {
+    let _blame = crate::blame::time(crate::blame::Step::PsoMade);
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     p.make();
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
@@ -1205,6 +1207,7 @@ fn until_made(p: &Pending, left: Duration) {
     if p.made.get().is_some() {
         return;
     }
+    let _blame = crate::blame::time(crate::blame::Step::PsoWait);
     let started = Instant::now();
     let _waiter = DoneWaiter::enter();
     let (lock, done) = &DONE;

@@ -55,6 +55,18 @@ impl Made {
     }
 
     pub(crate) fn lock(&self, index: u32) -> MadeSlot<'_> {
+        // Tried first: only a wait for another holder is timed
+        // (`crate::blame`).
+        if let Some(slot) = self.try_lock(index) {
+            return slot;
+        }
+        let started = std::time::Instant::now();
+        let slot = self.lock_waiting(index);
+        crate::blame::add(crate::blame::Step::MadeLock, started.elapsed());
+        slot
+    }
+
+    fn lock_waiting(&self, index: u32) -> MadeSlot<'_> {
         let index = index as usize;
         match self {
             Self::Single(keys) => MadeSlot::Single(lock(keys), index),

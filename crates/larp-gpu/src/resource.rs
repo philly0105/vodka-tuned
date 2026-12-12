@@ -1542,6 +1542,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if !make || r.host.refused.load(Relaxed) {
         return None;
     }
+    // Declared before the lock's guard, so dropped after it (`crate::blame`).
+    let _blame = crate::blame::time(crate::blame::Step::Texture);
     let _guard = r.host.make_lock.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(m) = r.host.made.get() {
         return Some(m.clone());
