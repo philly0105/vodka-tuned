@@ -4429,7 +4429,9 @@ impl State {
                 }
                 let started = std::time::Instant::now();
                 let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                let waited_us = started.elapsed().as_micros() as u64;
+                let waited = started.elapsed();
+                crate::blame::add(crate::blame::Step::HeapWait, waited);
+                let waited_us = waited.as_micros() as u64;
                 crate::host::note_hitch_us(crate::host::HITCH_HEAP_WAIT, waited_us);
                 (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, waited_us, _lock: guard })
             }
@@ -4443,6 +4445,8 @@ impl State {
         let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
             return Some(gpu);
         };
+        // The pass on this thread, to its end (`crate::blame`).
+        let _blame = crate::blame::time(crate::blame::Step::HeapPass);
         let started = std::time::Instant::now();
         // For the pass's line: host copies made on any thread while it runs.
         let copies_before = crate::shadow::copies_made();

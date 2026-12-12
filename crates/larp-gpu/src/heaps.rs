@@ -764,6 +764,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let mut gate = matches!(turn, Turn::Owner).then(|| Gate::new(&POOLS, &MADE, kind as usize));
     if let Some(waited) = waited {
         note_wait(kind, &turn, waited);
+        crate::blame::add(crate::blame::Step::Gate, waited);
     }
     match turn {
         Turn::Room(piece) => return Some(piece),
@@ -779,7 +780,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let started = std::time::Instant::now();
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    let elapsed_us = started.elapsed().as_micros() as u64;
+    let elapsed = started.elapsed();
+    crate::blame::add(crate::blame::Step::HeapMade, elapsed);
+    let elapsed_us = elapsed.as_micros() as u64;
     MAKING.fetch_sub(1, Ordering::Relaxed);
     crate::host::note_hitch_us(crate::host::HITCH_HEAP_MADE, elapsed_us);
     if made.is_ok() && heap.is_some() {

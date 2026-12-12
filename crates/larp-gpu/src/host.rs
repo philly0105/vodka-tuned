@@ -13115,6 +13115,7 @@ impl HostList {
                     return Some(shared);
                 }
                 stock.made_inline();
+                let _blame = crate::blame::time(crate::blame::Step::Budget);
                 let started = std::time::Instant::now();
                 let made = host()?.shared_buffer(Pool::Bind, 256);
                 made_late("shared", "empty", started);
@@ -13125,6 +13126,7 @@ impl HostList {
         let card = self
             .card_budget
             .get_or_init(|| {
+                let _blame = crate::blame::time(crate::blame::Step::Budget);
                 let started = std::time::Instant::now();
                 let made = self.make_card_budget();
                 made_late("card", if from_stock { "no card copy" } else { "empty" }, started);
@@ -14477,6 +14479,7 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn upload_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let _blame = crate::blame::time(crate::blame::Step::Buffer);
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         // A piece of a heap of ours (`crate::heaps`): the CPU fills what it
@@ -15902,6 +15905,7 @@ impl Host {
     /// counted in `pool` (`crate::hostmem`); committed, so zeroed.
     #[track_caller]
     pub(crate) fn shared_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let _blame = crate::blame::time(crate::blame::Step::Buffer);
         crate::made::at("shared buffer", size);
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
@@ -15993,6 +15997,7 @@ impl Host {
         if !self.card_mapped_supported() {
             return None;
         }
+        let _blame = crate::blame::time(crate::blame::Step::Buffer);
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -16036,6 +16041,7 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        let _blame = crate::blame::time(crate::blame::Step::Buffer);
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
@@ -16092,6 +16098,7 @@ impl Host {
     /// can be placed: the caller commits one, as before.
     #[track_caller]
     pub(crate) fn object_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        let _blame = crate::blame::time(crate::blame::Step::Buffer);
         let buffer = crate::heaps::buffer(
             &self.device,
             crate::heaps::Kind::Copies,

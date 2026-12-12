@@ -4016,11 +4016,31 @@ static BUFFERS: RwLock<BTreeMap<(u64, usize), Entry>> = RwLock::new(BTreeMap::ne
 type Buffers = BTreeMap<(u64, usize), Entry>;
 
 fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
-    BUFFERS.read().unwrap_or_else(|e| e.into_inner())
+    // Tried first: only a wait for a writer is timed (`crate::blame`).
+    match BUFFERS.try_read() {
+        Ok(map) => map,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let started = std::time::Instant::now();
+            let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+            crate::blame::add(crate::blame::Step::TableLock, started.elapsed());
+            map
+        }
+    }
 }
 
 fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
-    let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    // Tried first, as in [`buffers`].
+    let map = match BUFFERS.try_write() {
+        Ok(map) => map,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let started = std::time::Instant::now();
+            let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+            crate::blame::add(crate::blame::Step::TableLock, started.elapsed());
+            map
+        }
+    };
     // Under the lock, before anything changes: an answer a thread kept
     // ([`Kept`]) is given no more.
     OPENED.fetch_add(1, Ordering::Release);
@@ -5295,14 +5315,17 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         };
         let bytes = seen.end - key.0;
         // Made with no lock held.
-        let copy = match plan {
-            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
-            Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
-            Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
-                Some(fed) => fed,
-                None => Arc::new(mirrored(key.0, bytes, false)?),
-            },
-            Plan::Mirrored => Arc::new(mirrored(key.0, bytes, false)?),
+        let copy = {
+            let _blame = crate::blame::time(crate::blame::Step::Copy);
+            match plan {
+                Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
+                Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
+                Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
+                    Some(fed) => fed,
+                    None => Arc::new(mirrored(key.0, bytes, false)?),
+                },
+                Plan::Mirrored => Arc::new(mirrored(key.0, bytes, false)?),
+            }
         };
         // Whether no upload memory could be made for its first upload: it
         // is stored without one.
@@ -5342,7 +5365,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                         // Nothing stored: both locks let go while it is made.
                         drop(map);
                         drop(upload.take());
-                        match want.make() {
+                        match crate::blame::timed(crate::blame::Step::Copy, || want.make()) {
                             Some(made) => upload = Some(made),
                             None => no_memory = true,
                         }
@@ -5652,7 +5675,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     // buffer and texture objects only).
     if crate::regions::owned(start as usize, len as usize) {
         crate::regions::refused(crate::regions::Refused::Window, address as usize, (end - address) as usize);
-        let shadow = Arc::new(Shadow::owned_copy(start, len, true)?);
+        let shadow = Arc::new(crate::blame::timed(crate::blame::Step::Copy, || Shadow::owned_copy(start, len, true))?);
         note(&shadow);
         map.insert((start, len), shadow.clone());
         crate::descriptor::stage::changed(start, start + len);
@@ -5669,7 +5692,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
             std::panic::Location::caller(),
         );
     }
-    let shadow = Arc::new(window_mirror(start, len, false)?);
+    let shadow = Arc::new(crate::blame::timed(crate::blame::Step::Copy, || window_mirror(start, len, false))?);
     #[cfg(feature = "diagnostics")]
     if crate::bufobj::counts_miss(address as usize) {
         padded::window_made();
@@ -5701,7 +5724,7 @@ fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, 
     let size = len.next_multiple_of(1 << 16).max(1);
     // SAFETY: plain heap creation on a live device.
     let mut heap: Option<ID3D12Heap> = None;
-    let made_heap = unsafe {
+    let made_heap = crate::blame::timed(crate::blame::Step::HeapMade, || unsafe {
         host.device.CreateHeap(
             &D3D12_HEAP_DESC {
                 SizeInBytes: size + GRID12_SLACK,
@@ -5716,7 +5739,7 @@ fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, 
             },
             &mut heap,
         )
-    };
+    });
     let Some(heap) = made_heap.ok().and(heap) else {
         tracing::debug!(
             start = format_args!("{start:#x}"),
