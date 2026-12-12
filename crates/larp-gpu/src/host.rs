@@ -462,58 +462,53 @@ fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<C
     spans
 }
 
-/// The zeros an owned send of `len` of the title's bytes carries after
-/// them (`crate::shadow`'s `OwnedSend::zeros`), as the copy from the buffer
-/// of zeros: where in the copy it starts and how many bytes, never past
-/// that buffer's end. None for a send with no zeros.
-fn zero_tail(len: u64, zeros: u64) -> Option<(u64, u64)> {
-    (zeros != 0).then(|| (len, zeros.min(crate::heaps::COPIES_MOST)))
+/// The copies from the buffer of zeros (`Host::object_zeros`,
+/// [`crate::heaps::COPIES_MOST`] bytes) that zero the first `len` bytes of
+/// a buffer: where each starts in the buffer and how many bytes, never more
+/// than the zeros hold.
+fn zero_copies(len: u64) -> impl Iterator<Item = (u64, u64)> {
+    let most = crate::heaps::COPIES_MOST;
+    (0..len.div_ceil(most)).map(move |k| (k * most, (len - k * most).min(most)))
 }
+
+/// Zero fills ([`Host::zero_send`]) sent ahead of one submission, at most:
+/// they sit on the copy queue ahead of that submission's lists, so they are
+/// kept to about 0.2 ms of the copy engine (4 MiB) and about 0.14 ms of
+/// buffer creation (8 runs). The rest wait for the next submission.
+const ZERO_RUNS: usize = 8;
+const ZERO_BYTES: u64 = 4 << 20;
 
 #[cfg(test)]
 mod copy_span_tests {
-    use super::{copy_spans, zero_tail};
+    use super::{copy_spans, zero_copies};
 
-    /// An unzeroed copy's first send: its title bytes then zeros over the
-    /// rest, the two covering the buffer. A send with no upload memory:
-    /// zeros over all of it, and a later close's bytes over those. A send
-    /// carrying no zeros adds no copy.
+    /// A run longer than the buffer of zeros: copies of at most its size,
+    /// covering the run once, none overlapping.
     #[test]
-    fn zero_tails_follow_the_title_bytes() {
-        const WIDTH: u64 = 16;
-        const TITLE: usize = 0;
-        const ZEROS: usize = 1;
-        // (destination, title bytes, zeros) in send order.
-        let sends = [(0, 5, WIDTH - 5), (1, 0, WIDTH), (1, 7, 0), (2, WIDTH, 0)];
-        // (destination, source, at, len), as small_send builds them.
-        let mut copies = Vec::new();
-        for &(to, len, zeros) in &sends {
-            copies.push((to, TITLE, 0, len));
-            if let Some((at, len)) = zero_tail(len, zeros) {
-                copies.push((to, ZEROS, at, len));
+    fn zero_copies_split_at_the_zero_buffer() {
+        const MOST: u64 = crate::heaps::COPIES_MOST;
+        let len = 3 * MOST + (64 << 10);
+        let copies: Vec<_> = zero_copies(len).collect();
+        assert_eq!(copies.len(), 4);
+        assert!(copies.iter().all(|&(_, n)| n != 0 && n <= MOST));
+        let mut covered = vec![0u8; (len >> 16) as usize];
+        for &(at, n) in &copies {
+            assert!(at % (64 << 10) == 0 && n % (64 << 10) == 0);
+            for unit in (at >> 16)..((at + n) >> 16) {
+                covered[unit as usize] += 1;
             }
         }
-        assert_eq!(copies.iter().filter(|c| c.1 == ZEROS).count(), 2);
-        let mut actual = [[None; WIDTH as usize]; 3];
-        for span in copy_spans(copies.iter().map(|&(to, _, at, len)| (to, at, len))) {
-            let (to, from, ..) = copies[span.copy];
-            for pos in span.from..span.to {
-                assert!(actual[to][pos as usize].replace(from).is_none());
-            }
+        assert!(covered.iter().all(|&c| c == 1));
+        // As the copy queue gets them: disjoint spans, one per copy, whole.
+        let spans = copy_spans(copies.iter().map(|&(at, n)| (0, at, n)));
+        assert_eq!(spans.len(), copies.len());
+        for span in &spans {
+            let (at, n) = copies[span.copy];
+            assert_eq!((span.from, span.to), (at, at + n));
         }
-        let expect = |to: usize, pos: u64| match to {
-            0 if pos < 5 => TITLE,
-            1 if pos < 7 => TITLE,
-            2 => TITLE,
-            _ => ZEROS,
-        };
-        for (to, buffer) in actual.iter().enumerate() {
-            for (pos, from) in buffer.iter().enumerate() {
-                assert_eq!(*from, Some(expect(to, pos as u64)), "buffer {to} byte {pos}");
-            }
-        }
-        assert_eq!(zero_tail(0, 0), None);
-        assert_eq!(zero_tail(9, 2 * crate::heaps::COPIES_MOST), Some((9, crate::heaps::COPIES_MOST)));
+        assert_eq!(zero_copies(0).count(), 0);
+        assert_eq!(zero_copies(MOST).collect::<Vec<_>>(), [(0, MOST)]);
+        assert_eq!(zero_copies(64 << 10).collect::<Vec<_>>(), [(0, 64 << 10)]);
     }
 
     #[test]
@@ -7294,29 +7289,17 @@ impl Host {
         // so it never writes into unmapped or still-in-flight aliased tiles.
         crate::poolheap::send(self);
         if !up.is_empty() {
-            let mut copies = Vec::with_capacity(up.len());
-            for send in &up {
-                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
-                copies.push(CopyUp {
-                    class,
+            let copies: Vec<_> = up
+                .iter()
+                .map(|send| CopyUp {
+                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
                     to: &send.copy.buffer,
                     from: &send.upload,
                     offset: send.offset,
                     at: 0,
                     len: send.len,
-                });
-                // A copy in a piece of a heap of ours: zeros over what the
-                // title's bytes do not cover, in the same send and after them,
-                // so that its bytes at the first read are a committed one's.
-                // Never past the zero buffer's end (a copy is at most its size).
-                if let Some((at, len)) = zero_tail(send.len, send.zeros) {
-                    let zeros = self.object_zeros();
-                    debug_assert!(zeros.is_some() && send.zeros <= crate::heaps::COPIES_MOST);
-                    if let Some(zeros) = zeros {
-                        copies.push(CopyUp { class, to: &send.copy.buffer, from: zeros, offset: 0, at, len });
-                    }
-                }
-            }
+                })
+                .collect();
             self.copies_behind_tiles();
             self.copy_send(number, &copies);
             // Until this submission has finished (it is counted started),
@@ -7358,8 +7341,6 @@ impl Host {
                 }]);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    // (A taken buffer's copy is committed: no zeros to send.)
-                    debug_assert_eq!(send.zeros, 0);
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
                 if !ahead {
@@ -7659,6 +7640,102 @@ impl Host {
             self.copy_sent.store(value, Ordering::Release);
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Ahead of submission `number`'s lists, under the submission lock:
+    /// pieces of buffer objects' copies given back dirty
+    /// (`crate::heaps::Kind::Copies`) zeroed on the copy queue, so that a
+    /// piece taken again reads zeros until its first send lands, as a
+    /// committed buffer does. Fills whose fence value the copy queue has
+    /// reached free their runs first. Each run is zeroed through a buffer
+    /// placed over exactly that run, which no live buffer overlaps; at most
+    /// [`ZERO_RUNS`] runs and [`ZERO_BYTES`] at a time, the rest at later
+    /// submissions. A run whose buffer cannot be placed stays dirty and is
+    /// tried again then. The submission's queue must go behind these copies
+    /// ([`Host::behind_copies`]): their list is used again once `number`
+    /// has finished ([`keep_copy`]).
+    fn zero_send(&self, number: u64) {
+        if !crate::heaps::zero_work() {
+            return;
+        }
+        let _zone = larp_tracy::zone!("zero_send");
+        // SAFETY: a plain query, never a wait.
+        crate::heaps::zero_finish(unsafe { self.copy_fence.GetCompletedValue() });
+        let Some(zeros) = self.object_zeros() else { return };
+        let started = crate::heaps::zero_start(ZERO_RUNS, ZERO_BYTES);
+        if started.is_empty() {
+            return;
+        }
+        let mut failed = false;
+        let mut sent = Vec::with_capacity(started.len());
+        for (heap_number, heap, at, len) in &started {
+            let temp = if failed {
+                None
+            } else {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: *len,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_NONE,
+                    ..Default::default()
+                };
+                let mut made: Option<ID3D12Resource> = None;
+                // SAFETY: a heap of ours and a run of it no live buffer lies in.
+                let placed = unsafe {
+                    self.device.CreatePlacedResource(heap, *at, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+                };
+                match placed.as_ref().ok().and(made) {
+                    Some(temp) => Some(temp),
+                    None => {
+                        static SAID: std::sync::Once = std::sync::Once::new();
+                        SAID.call_once(|| {
+                            tracing::warn!(
+                                error = ?placed.err(),
+                                len,
+                                "buffer objects' copies: a run given back could not be zeroed; it stays dirty and is tried again (said once)"
+                            );
+                        });
+                        failed = true;
+                        None
+                    }
+                }
+            };
+            sent.push((*heap_number, *at, *len, temp));
+        }
+        let copies: Vec<CopyUp<&ID3D12Resource>> = sent
+            .iter()
+            .filter_map(|(_, _, len, temp)| Some((*len, temp.as_ref()?)))
+            .flat_map(|(len, temp)| {
+                zero_copies(len).map(move |(at, n)| CopyUp {
+                    class: CopyClass::Object,
+                    to: temp,
+                    from: zeros,
+                    offset: 0,
+                    at,
+                    len: n,
+                })
+            })
+            .collect();
+        let mut tag = 0;
+        if !copies.is_empty() {
+            // The fills' fence value is the signal right behind them: sent
+            // and signalled together, so that no other copy comes between.
+            // (On the copy queue the run's buffer is promoted to a copy
+            // destination and the zeros to a copy source, and both decay to
+            // the common state once the list has run.)
+            let before = self.copy_sent.load(Ordering::Acquire);
+            self.copy_send(number, &copies);
+            self.signal_copies();
+            tag = self.copy_sent.load(Ordering::Acquire);
+            debug_assert!(tag > before, "zero fills sent with no signal behind them");
+        }
+        drop(copies);
+        let sent: Vec<_> = sent.into_iter().map(|(heap, at, _, temp)| (heap, at, temp)).collect();
+        crate::heaps::zero_sent(&sent, tag);
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -10694,6 +10771,11 @@ impl Host {
         // P0: `EXECUTED` must reach this cut on every path past it; fired
         // after the execute below, with the drop as backstop.
         let mut cut_executed = CutExecuted::executed(this_submission);
+        // Pieces of buffer objects' copies given back, zeroed before they
+        // are cut again. Here, ahead of `behind_copies` below and never past
+        // it: the submission's queue must wait for these copies, as their
+        // list is reset once this submission has finished (`keep_copy`).
+        self.zero_send(this_submission);
         // Signal after the copy uploads so the fence can complete during
         // tile mapping and the rest of submission preparation.
         self.signal_copies();
@@ -15605,10 +15687,12 @@ impl Host {
     /// A buffer as [`Host::uav_buffer`]'s for a buffer object's copy
     /// (`crate::shadow`'s uploaded copies) of `size` bytes, at most
     /// [`crate::heaps::COPIES_MOST`]: a piece of a heap of ours
-    /// ([`crate::heaps::Kind::Copies`]), not zeroed. Its piece is taken again
-    /// only once the host has destroyed it, which the layer lets happen only
-    /// after every submission naming it has finished. `None` where none can
-    /// be placed: the caller commits one, as before.
+    /// ([`crate::heaps::Kind::Copies`]), zero as a committed buffer is: a
+    /// new heap is zero, and a piece given back is cut again only once a
+    /// zero fill over it has finished ([`Host::zero_send`]). Its piece comes
+    /// back only once the host has destroyed it, which the layer lets happen
+    /// only after every submission naming it has finished. `None` where none
+    /// can be placed: the caller commits one, as before.
     #[track_caller]
     pub(crate) fn object_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         let buffer = crate::heaps::buffer(
@@ -15625,11 +15709,11 @@ impl Host {
 
     /// A buffer of [`crate::heaps::COPIES_MOST`] zeros in the card's memory,
     /// made once (committed, so zeroed), that nothing writes or views: what
-    /// the copy queue copies over the bytes of an [`Host::object_buffer`]
-    /// the title's do not cover (`crate::shadow`'s `OwnedSend::zeros`). It
-    /// stays in the common state, promoted to a copy source on the copy
-    /// queue. `None` for the whole run if it could not be made (said once):
-    /// buffer objects' copies are then committed, as before.
+    /// the copy queue copies over the pieces [`Host::object_buffer`]s give
+    /// back, before they are cut again ([`Host::zero_send`]). It stays in
+    /// the common state, promoted to a copy source on the copy queue. `None`
+    /// for the whole run if it could not be made (said once): buffer
+    /// objects' copies are then committed, as before.
     pub(crate) fn object_zeros(&self) -> Option<&'static ID3D12Resource> {
         static ZEROS: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
         ZEROS

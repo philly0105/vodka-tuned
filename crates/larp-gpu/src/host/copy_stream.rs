@@ -172,11 +172,11 @@ mod tests {
         assert_eq!(sent, [(12, 24, 48, 2), (14, 26, 56, 4)]);
     }
 
-    /// Unzeroed buffer objects' copies (`crate::shadow`'s `OwnedSend::zeros`):
-    /// each send's title bytes then zeros over the rest of the same buffer, a
-    /// send with no title bytes (no upload memory) and a later close's upload
-    /// over it. Every byte ends as the uploads applied in order leave it, and
-    /// no copy of no bytes is emitted.
+    /// Uploads from two sources into the same buffers, some of no bytes: one
+    /// send's bytes then another source's over the rest of the same buffer,
+    /// a send of no bytes, a whole-buffer copy and a later upload over it.
+    /// Every byte ends as the uploads applied in order leave it, and no copy
+    /// of no bytes is emitted.
     #[test]
     fn title_bytes_then_zeros_land_in_order() {
         const WIDTH: u64 = 16;

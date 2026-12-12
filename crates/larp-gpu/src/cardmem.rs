@@ -448,15 +448,22 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
     // Buffer objects' copies: placed in heaps of their own kind
-    // (`crate::heaps`) or committed, and what those heaps hold and leave free.
+    // (`crate::heaps`) or committed, what those heaps hold, leave free and
+    // have given back still to zero, and their zero fills since the start.
     let slabs = {
         let [placed, committed] = crate::shadow::uploaded_placed();
-        let (n, held, unused) = crate::heaps::kind_bytes(crate::heaps::Kind::Copies);
+        let (n, held, unused, dirty, filling) = crate::heaps::kind_bytes(crate::heaps::Kind::Copies);
+        let [started, finished, zeroed, failed, let_go] = crate::heaps::zero_counts();
         format!(
-            "{}, uploaded {placed} placed {committed} committed {n} heaps {} MiB held {} MiB free",
+            "{}, uploaded {placed} placed {committed} committed {n} heaps {} MiB held {} MiB free {} MiB dirty {} MiB filling, \
+             zero fills {started} started {finished} finished {} MiB zeroed {failed} failed {} MiB let go dirty",
             crate::ownedslab::summary(),
             held >> 20,
-            unused >> 20
+            unused >> 20,
+            dirty >> 20,
+            filling >> 20,
+            zeroed >> 20,
+            let_go >> 20
         )
     };
     tracing::info!(
