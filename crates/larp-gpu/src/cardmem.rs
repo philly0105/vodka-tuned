@@ -482,9 +482,6 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         // Host copies placed in heaps of their own class (`crate::ownedslab`),
         // then buffer objects' copies.
         slabs = %slabs,
-        // Video write-backs' uploads skipped as repeats since the last line
-        // (`crate::texevents` `repeat`, LARP_VIDEO_REPEATS).
-        video_repeats = %crate::texevents::video_repeats_line(),
         "card memory summary"
     );
 }

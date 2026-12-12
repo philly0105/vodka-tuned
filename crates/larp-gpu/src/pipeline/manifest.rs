@@ -54,7 +54,7 @@ const RECORD: usize = 32;
 /// diagnostics, and this switch itself. Draw distance, population and
 /// the frame cap change title settings only. The blob folder is a
 /// separate identity input ([`Parts::dir`]).
-const RUNTIME_ONLY: [&str; 58] = [
+const RUNTIME_ONLY: [&str; 57] = [
     "LARP_PIPELINE_WORKERS",
     "LARP_SUBRENDER_WORKERS",
     "LARP_DSTORAGE_WORKERS",
@@ -112,7 +112,6 @@ const RUNTIME_ONLY: [&str; 58] = [
     "LARP_MMCSS_RELAY",
     "LARP_ALIAS_TILED",
     "LARP_LATEWARP_PATH",
-    "LARP_VIDEO_REPEATS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -690,20 +689,6 @@ mod tests {
             for value in ["1", "8", "max", "D:/saves", "off"] {
                 assert_eq!(with(&[(knob, value)]), base, "{knob}={value} changed the identity");
             }
-        }
-    }
-
-    #[test]
-    fn the_video_repeats_switch_keeps_the_identity() {
-        // It decides which uploads into texture objects go, never a pipeline.
-        let kept = [("LARP_SHADER_REPLACE", "a"), ("VKD3D_CONFIG", "b")];
-        let with = |extra: &[(&str, &str)]| {
-            blob_env(kept.iter().chain(extra).map(|(k, v)| (OsString::from(k), OsString::from(v))))
-        };
-        assert!(RUNTIME_ONLY.contains(&"LARP_VIDEO_REPEATS"));
-        assert!(!affects_blobs(OsStr::new("LARP_VIDEO_REPEATS")));
-        for value in ["on", "1", "0", "off", "shadow"] {
-            assert_eq!(with(&[("LARP_VIDEO_REPEATS", value)]), with(&[]), "LARP_VIDEO_REPEATS={value}");
         }
     }
 
