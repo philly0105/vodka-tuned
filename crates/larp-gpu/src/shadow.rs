@@ -2612,9 +2612,22 @@ impl Shadow {
         } else {
             None
         };
-        let (buffer, object_direct) = match direct {
-            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map)))),
-            None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None),
+        // First use can bring in thousands of small objects in one pass.
+        // Place unmapped copies in fresh, zeroed ranges, keeping the same
+        // COMMON state and UAV flags as the committed fallback.
+        let (buffer, object_direct, slab) = match direct {
+            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
+            None => {
+                let host = host()?;
+                let placed = crate::ownedslab::place_uploaded(size).and_then(|(heap, offset, place)| {
+                    let buffer = host.uav_buffer_from(&heap, offset, size)?;
+                    crate::poolheap::hold(&buffer, &heap).then_some((buffer, place))
+                });
+                match placed {
+                    Some((buffer, place)) => (buffer, None, Some(place)),
+                    None => (host.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
+                }
+            }
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
@@ -2624,6 +2637,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.uploaded = Some(object);
         shadow.object_direct = object_direct;
+        shadow.slab = slab;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)

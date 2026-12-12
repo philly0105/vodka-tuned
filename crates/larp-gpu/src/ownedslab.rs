@@ -1,5 +1,6 @@
-//! Host copies of memory the GPU owns outside the title's alias pool
-//! (`crate::shadow`'s owned copies), placed in heaps shared by many.
+//! Host copies of GPU-owned memory outside the alias pool, and uploaded
+//! buffer objects. The two use separate heaps and growth limits so a long-lived
+//! object cannot pin the space used by short-lived frame buffers.
 //!
 //! Each such copy was a committed buffer of its own. Making one is a call
 //! into the kernel, 1 to 3 ms on an RTX 5060, on the title's render thread
@@ -51,10 +52,14 @@ struct Counts {
     kept: AtomicU64,
 }
 
-static COUNTS: Counts = Counts {
-    live: AtomicU64::new(0),
-    kept: AtomicU64::new(0),
-};
+impl Counts {
+    const fn new() -> Self {
+        Self { live: AtomicU64::new(0), kept: AtomicU64::new(0) }
+    }
+}
+
+static OWNED: Counts = Counts::new();
+static UPLOADED: Counts = Counts::new();
 
 /// A heap's share of `Counts::kept`, given back when the last copy in it
 /// and the heap's turn as the one placed in are over.
@@ -159,7 +164,7 @@ impl<H: Clone> Slabs<H> {
 }
 
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
-    counts: &COUNTS,
+    counts: &OWNED,
     now: None,
 });
 
@@ -170,10 +175,22 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place(size, make)
+        .place(size, || make(&OWNED, "host copies of memory the GPU owns"))
 }
 
-fn make() -> Option<ID3D12Heap> {
+/// Fresh space for an uploaded buffer object, with its own retention budget.
+pub(crate) fn place_uploaded(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+    static OBJECTS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
+        counts: &UPLOADED,
+        now: None,
+    });
+    OBJECTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .place(size, || make(&UPLOADED, "uploaded buffer objects"))
+}
+
+fn make(counts: &Counts, name: &'static str) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
@@ -195,11 +212,12 @@ fn make() -> Option<ID3D12Heap> {
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
-    crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
+    crate::host::name(&heap, || name.to_owned());
     tracing::debug!(
-        live_mb = COUNTS.live.load(Relaxed) >> 20,
-        kept_mb = (COUNTS.kept.load(Relaxed) + HEAP) >> 20,
-        "host copies: a heap made for copies of memory the GPU owns"
+        name,
+        live_mb = counts.live.load(Relaxed) >> 20,
+        kept_mb = (counts.kept.load(Relaxed) + HEAP) >> 20,
+        "host copies: made a heap"
     );
     Some(heap)
 }
