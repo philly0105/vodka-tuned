@@ -4417,6 +4417,8 @@ impl State {
         struct HeapPass<'a> {
             completed: &'a AtomicU64,
             stamp: u64,
+            // The wait for the lock, for the pass's line.
+            waited_us: u64,
             _lock: std::sync::MutexGuard<'a, ()>,
         }
         impl<'a> HeapPass<'a> {
@@ -4427,8 +4429,9 @@ impl State {
                 }
                 let started = std::time::Instant::now();
                 let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                crate::host::note_hitch_us(crate::host::HITCH_HEAP_WAIT, started.elapsed().as_micros() as u64);
-                (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
+                let waited_us = started.elapsed().as_micros() as u64;
+                crate::host::note_hitch_us(crate::host::HITCH_HEAP_WAIT, waited_us);
+                (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, waited_us, _lock: guard })
             }
             fn finish(self) {
                 self.completed.store(self.stamp, Ordering::Release);
@@ -4453,7 +4456,11 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
+        let picking = std::time::Instant::now();
         let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        // For the pass's line: the waits for its two locks (the first
+        // before `started`, this one within it).
+        let wait_us = pass.waited_us + picking.elapsed().as_micros() as u64;
         let picks = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
@@ -4696,6 +4703,7 @@ impl State {
                 changed = why[2],
                 select_us = selected_at.duration_since(started).as_micros() as u64,
                 resolve_us = resolved_at.duration_since(selected_at).as_micros() as u64,
+                wait_us,
                 copies = spans.len(),
                 new_copies,
                 suppressed = held.unwrap_or(0),

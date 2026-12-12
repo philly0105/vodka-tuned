@@ -694,8 +694,8 @@ pub(crate) fn zero_sent(sent: &[(usize, u64, Option<ID3D12Resource>)], tag: u64)
 
 /// The fills the copy queue has finished, its fence at `completed`: their
 /// runs free again, and the heaps that leaves to go by the rule
-/// ([`let_go`]).
-pub(crate) fn zero_finish(completed: u64) {
+/// ([`let_go`]). The number of runs finished comes back.
+pub(crate) fn zero_finish(completed: u64) -> usize {
     let mut temps = Vec::new();
     let mut done = Vec::new();
     {
@@ -713,6 +713,7 @@ pub(crate) fn zero_finish(completed: u64) {
     // buffer placed there, which must overlap no buffer still alive. The
     // runs stay filling meanwhile, so their heaps stay.
     drop(temps);
+    let finished = done.len();
     let released = {
         let mut pools = pools();
         let pool = &mut pools[Kind::Copies as usize];
@@ -731,11 +732,27 @@ pub(crate) fn zero_finish(completed: u64) {
     for h in released {
         release(Kind::Copies, Some(h));
     }
+    finished
 }
 
 /// For the card's memory summary (`crate::cardmem`): [`ZEROS`].
 pub(crate) fn zero_counts() -> [u64; 5] {
     std::array::from_fn(|i| ZEROS[i].load(Ordering::Relaxed))
+}
+
+/// The longest call of `Host::zero_send` in microseconds, and the most runs
+/// one call finished, since the last summary ([`zero_peaks`]).
+static ZERO_PEAKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A call of `Host::zero_send`: `us` long, `finished` runs finished.
+pub(crate) fn zero_call(us: u64, finished: u64) {
+    ZERO_PEAKS[0].fetch_max(us, Ordering::Relaxed);
+    ZERO_PEAKS[1].fetch_max(finished, Ordering::Relaxed);
+}
+
+/// For the card's memory summary: [`ZERO_PEAKS`], begun again.
+pub(crate) fn zero_peaks() -> [u64; 2] {
+    std::array::from_fn(|i| ZERO_PEAKS[i].swap(0, Ordering::Relaxed))
 }
 
 fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {

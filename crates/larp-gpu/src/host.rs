@@ -1690,7 +1690,23 @@ pub(crate) const HITCH_THIN_BLOCKED: usize = 11;
 pub(crate) const HITCH_THIN_EXTERNAL: usize = 12;
 pub(crate) const HITCH_HEAP_PASS: usize = 13;
 pub(crate) const HITCH_HEAP_WAIT: usize = 14;
-const HITCH_SLOTS: usize = HITCH_HEAP_WAIT + 1;
+// The submission lock waited for (before HITCH_PRE_PREP's start), and
+// within HITCH_PRE_PREP: the plan and the settle of a blocked submission
+// (its waits on the line are in HITCH_GPU_WAIT too), the sweep, the slots
+// made at last and the freed ones given back, the uploads into texture
+// objects. The rest of HITCH_PRE_PREP is the difference.
+const HITCH_LOCK: usize = 15;
+const HITCH_BLOCKED: usize = 16;
+const HITCH_SWEEP: usize = 17;
+const HITCH_VIEWS: usize = 18;
+const HITCH_OBJECT: usize = 19;
+// Within HITCH_PREP: [`Host::zero_send`], its fills finished and its fills
+// started; the drains of the waiting sends (the early one and the late one).
+const HITCH_ZERO: usize = 20;
+const HITCH_ZERO_FINISH: usize = 21;
+const HITCH_ZERO_START: usize = 22;
+const HITCH_SENDS: usize = 23;
+const HITCH_SLOTS: usize = HITCH_SENDS + 1;
 static HITCH_US: [std::sync::atomic::AtomicU64; HITCH_SLOTS] = [const { std::sync::atomic::AtomicU64::new(0) }; HITCH_SLOTS];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -7665,8 +7681,22 @@ impl Host {
             return;
         }
         let _zone = larp_tracy::zone!("zero_send");
+        let began = std::time::Instant::now();
         // SAFETY: a plain query, never a wait.
-        crate::heaps::zero_finish(unsafe { self.copy_fence.GetCompletedValue() });
+        let finished = crate::heaps::zero_finish(unsafe { self.copy_fence.GetCompletedValue() });
+        let finished_at = std::time::Instant::now();
+        self.zero_start(number);
+        let ended = std::time::Instant::now();
+        let us = (ended - began).as_micros() as u64;
+        note_hitch_us(HITCH_ZERO, us);
+        note_hitch_us(HITCH_ZERO_FINISH, (finished_at - began).as_micros() as u64);
+        note_hitch_us(HITCH_ZERO_START, (ended - finished_at).as_micros() as u64);
+        crate::heaps::zero_call(us, finished as u64);
+    }
+
+    /// [`Host::zero_send`]'s second half: new fills started, their buffers
+    /// placed and their copies sent.
+    fn zero_start(&self, number: u64) {
         // The first submission a fill may be started at again after a run's
         // buffer could not be placed ([`ZERO_RETRY`]).
         static RETRY_AT: AtomicU64 = AtomicU64::new(0);
@@ -10335,8 +10365,11 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
+        // (Held already for a split submission's later groups: no wait here.)
+        let waiting = std::time::Instant::now();
         let mut submitted = submitted.unwrap_or_else(|| self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
         let locked = std::time::Instant::now();
+        note_hitch_us(HITCH_LOCK, (locked - waiting).as_micros() as u64);
         crate::cardmem::placeline::mover();
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
@@ -10366,6 +10399,8 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
+        let swept_from = std::time::Instant::now();
+        note_hitch_us(HITCH_BLOCKED, (swept_from - locked).as_micros() as u64);
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         tick();
         let behind = late && flying();
@@ -10393,6 +10428,8 @@ impl Host {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
+        let views_from = std::time::Instant::now();
+        note_hitch_us(HITCH_SWEEP, (views_from - swept_from).as_micros() as u64);
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
@@ -10400,6 +10437,7 @@ impl Host {
         crate::descriptor::make_waiting();
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
+        note_hitch_us(HITCH_VIEWS, views_from.elapsed().as_micros() as u64);
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
@@ -10435,7 +10473,9 @@ impl Host {
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
+        let objects_from = std::time::Instant::now();
         self.object_send(this_submission, prelude_sends.as_mut());
+        note_hitch_us(HITCH_OBJECT, objects_from.elapsed().as_micros() as u64);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -10471,6 +10511,7 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
+        let sends_from = std::time::Instant::now();
         // Drain the heap while the CPU is still preparing. The late drain
         // covers writes announced during preparation. It can share the copy
         // fence with this drain if neither needs an early graphics wait.
@@ -10488,6 +10529,7 @@ impl Host {
             }
             self.signal_copies();
         }
+        note_hitch_us(HITCH_SENDS, sends_from.elapsed().as_micros() as u64);
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
@@ -10769,6 +10811,7 @@ impl Host {
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
+        let sends_from = std::time::Instant::now();
         if crate::shadow::owned_sends_waiting() {
             self.small_send(this_submission, prelude_sends.as_mut());
         }
@@ -10777,6 +10820,7 @@ impl Host {
         if crate::heapfeed::queued() {
             self.heap_send(this_submission, prelude_sends.as_mut());
         }
+        note_hitch_us(HITCH_SENDS, sends_from.elapsed().as_micros() as u64);
         // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: past the last take of
         // queued heap copies and object uploads, cut this submission so writes
         // in place decided before it land before the GPU sees it.
@@ -14456,6 +14500,15 @@ impl Meter {
                     frame_wait_ms = format_args!("{:.1}", h_us[HITCH_FRAME_WAIT] as f64 / 1e3),
                     heapfeed_ms = format_args!("{:.1}", h_us[HITCH_HEAPFEED] as f64 / 1e3),
                     pso_wait_ms = format_args!("{:.1}", h_us[HITCH_PSO_WAIT] as f64 / 1e3),
+                    lock_ms = format_args!("{:.1}", h_us[HITCH_LOCK] as f64 / 1e3),
+                    blocked_ms = format_args!("{:.1}", h_us[HITCH_BLOCKED] as f64 / 1e3),
+                    sweep_ms = format_args!("{:.1}", h_us[HITCH_SWEEP] as f64 / 1e3),
+                    views_ms = format_args!("{:.1}", h_us[HITCH_VIEWS] as f64 / 1e3),
+                    object_ms = format_args!("{:.1}", h_us[HITCH_OBJECT] as f64 / 1e3),
+                    zero_ms = format_args!("{:.1}", h_us[HITCH_ZERO] as f64 / 1e3),
+                    zero_finish_ms = format_args!("{:.1}", h_us[HITCH_ZERO_FINISH] as f64 / 1e3),
+                    zero_start_ms = format_args!("{:.1}", h_us[HITCH_ZERO_START] as f64 / 1e3),
+                    sends_ms = format_args!("{:.1}", h_us[HITCH_SENDS] as f64 / 1e3),
                     draws = frame_draws,
                     making = crate::pipeline::making(),
                     "hitch: frame interval exceeded threshold"

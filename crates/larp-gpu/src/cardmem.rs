@@ -454,9 +454,12 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         let [placed, committed] = crate::shadow::uploaded_placed();
         let (n, held, unused, dirty, filling) = crate::heaps::kind_bytes(crate::heaps::Kind::Copies);
         let [started, finished, zeroed, failed, let_go] = crate::heaps::zero_counts();
+        // Since the last summary: the longest zero_send, and the most runs one finished.
+        let [longest_us, most_finished] = crate::heaps::zero_peaks();
         format!(
             "{}, uploaded {placed} placed {committed} committed {n} heaps {} MiB held {} MiB free {} MiB dirty {} MiB filling, \
-             zero fills {started} started {finished} finished {} MiB zeroed {failed} failed {} MiB let go dirty",
+             zero fills {started} started {finished} finished {} MiB zeroed {failed} failed {} MiB let go dirty, \
+             zero call longest {longest_us} us most {most_finished} finished",
             crate::ownedslab::summary(),
             held >> 20,
             unused >> 20,
