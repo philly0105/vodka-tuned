@@ -1,5 +1,40 @@
 # VODKA
 
+## This fork
+
+This is a personal fork of [skuza-oss/vodka](https://github.com/skuza-oss/vodka) at v0.6.0, modified on 12 December 2026. It is not the upstream project. For releases, the installer, the launcher and support, go upstream. This fork publishes source only, no binaries. Everything below this section is upstream's README, unchanged.
+
+All changes are in `crates/larp-gpu`. They aim at fewer slow frames at a fixed frame cap on a laptop card with 12 GB of memory. `git diff v0.6.0 heap-11b` shows them.
+
+- `main` (tag `heap-11b` plus this note) is the build I play.
+- `heap-14-candidate` is later work that was not adopted: tag `heap-14`, a byte audit that only runs in diagnostics builds, and this note. It had fewer slow frames than `heap-11b` on one test route and more on the other.
+
+Names such as `heap-11b` or `heap12-long` in commit messages and comments are labels of local test builds and runs. Their logs are not in this repository.
+
+The main changes since v0.6.0 (`git log v0.6.0..heap-11b` has all of them):
+
+- `VODKA_BASE_PACE_FPS` (10 to 240, off when unset) paces rendered frames at the frame clock from the first frame. It is a floor on the interval the title asks for. Setting `frame_rate` in the F10 menu replaces it with that rate, and clearing that setting turns it off until restart.
+- The buffer scan at world entry visits each descriptor watch bucket once. Against this fork's own starting point (v0.6.0 plus the first commit's changes) the scan fell from about 750 ms to about 180 ms. v0.6.0 itself does not log the scan and was not timed.
+- Small uploaded buffer copies are placed in pooled heaps of their own, zeroed when they come back and reused.
+- The heap buffer pass no longer counts its own writes as the title's.
+- When takes run short of room, card, upload, read-back and shared heaps are made one at a time. A take waits at most 1 s for another's heap before making its own.
+- Hitch lines in the log say which step the time went to.
+- Carried from earlier local work in the first commit: worker counts, overlay, data folder, frame rate, draw scale and density variables no longer change the pipeline cache's identity; saving the pipeline cache copies less and survives a line cut short; compile workers are all woken in play; the descriptor change history is longer.
+
+Measured on one laptop (i9-13900HX, RTX 4080 Laptop 12 GB, 32 GB RAM) with the Series S preset, 1920x1080, DLSS quality, hardware ray tracing and XeSS frame generation 2x, on the same scripted 20 minute run (about 17 minutes in the world) along a camera route through a heavy city view:
+
+| | v0.6.0, no cap (about 43 fps) | `heap-11b`, capped at 40 |
+| --- | --- | --- |
+| Frames | 47,017 | 41,832 |
+| Frames of 30 ms or more | 3,664 (7.8%) | 492 (1.2%) |
+| Frames of 45 ms or more | 29 | 7 |
+| Frames of 65 ms or more | 2 | 2 |
+| Change from one frame to the next, median / 95th percentile | 3.4 / 12.6 ms | 0.8 / 3.5 ms |
+
+That is one run of each on one machine. The v0.6.0 run had no cap and the `heap-11b` run was capped at 40, so much of the difference in the 30 ms row and the frame-to-frame row may be the cap and not the code.
+
+Limits: nothing was tested for longer than 20 minutes. With `LARP_SUBRENDER_WORKERS=5` this build lost the graphics device within a minute in two runs; every measurement used 8. Neither was checked against v0.6.0.
+
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 
 VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`, an Xbox Series compatibility layer. It runs the title from a copy you supply and focuses on pushing rendered frame rates, VRAM stability, and effortless PC setup.
