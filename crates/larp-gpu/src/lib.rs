@@ -70,6 +70,8 @@ pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
 #[cfg(feature = "diagnostics")]
+mod byteaudit;
+#[cfg(feature = "diagnostics")]
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
 mod copystat;

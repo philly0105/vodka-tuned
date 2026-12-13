@@ -1033,6 +1033,7 @@ pub(crate) fn report(frames: f64) {
         per(AT_SUBMIT),
         mb(AT_SUBMIT_BYTES),
     );
+    crate::byteaudit::objects_line(frames);
     let leaves: Vec<String> = (0..LEAVES)
         .map(|i| format!("{} {:.2} ({} since the start)", LEAVE_WORDS[i], per(LEFT + i), ever[LEFT + i]))
         .collect();

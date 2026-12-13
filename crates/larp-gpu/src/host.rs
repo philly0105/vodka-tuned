@@ -7608,6 +7608,8 @@ impl Host {
         if owned.is_empty() {
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        crate::byteaudit::readback_up(owned.iter().map(|send| send.len).sum());
         self.graphics_send(crate::queues::SEND_READBACK, |t| {
             owned
                 .iter()
@@ -13039,6 +13041,8 @@ impl HostList {
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             let place = place.then(|| (lent(&buffer), 0));
             self.deferred().hold_upload(buffer, len);
+            #[cfg(feature = "diagnostics")]
+            crate::byteaudit::scratch(len);
             return Some((place, gpu, data));
         }
         // Align `s.used` up to `align` when a 256-byte allocation follows a 16-byte one.
@@ -13063,6 +13067,8 @@ impl HostList {
         let (data, gpu) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu);
         s.used = at + len;
         let place = place.then(|| (lent(&s.chunks[s.current].0.buffer), at));
+        #[cfg(feature = "diagnostics")]
+        crate::byteaudit::scratch(len);
         Some((place, gpu + at, (data + at as usize) as *mut u8))
     }
 
@@ -14973,6 +14979,8 @@ impl Meter {
         crate::heapfeed::line(frames);
         crate::shadow::object_direct_line(frames);
         copy_line(frames);
+        #[cfg(feature = "diagnostics")]
+        crate::byteaudit::plain_line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {

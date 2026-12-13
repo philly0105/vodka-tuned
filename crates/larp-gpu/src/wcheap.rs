@@ -768,6 +768,10 @@ pub fn unlocking(lock: Lock) {
     if let Some(object) = lock_object(&lock) {
         crate::bufobj::lock_closing(&object);
         let how = crate::shadow::object_written(&object);
+        #[cfg(feature = "diagnostics")]
+        if matches!(how, crate::bufobj::Closed::Sent) {
+            crate::byteaudit::closed(lock.mode, lock.ptr, lock.size, object.start, object.len);
+        }
         crate::bufobj::closed(&object, how);
         return;
     }

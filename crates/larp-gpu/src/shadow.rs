@@ -168,6 +168,10 @@ pub(crate) struct Shadow {
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
     pub(crate) place: crate::cardmem::placeline::Mark,
+    /// Of a buffer object's or a taken buffer's copy: the hashes of its last
+    /// send's bytes (`crate::byteaudit`, diagnostics).
+    #[cfg(feature = "diagnostics")]
+    sent_hashes: crate::byteaudit::Hashes,
 }
 
 /// The host heap a copy's buffer is placed over, whole, and the buffers
@@ -2363,6 +2367,8 @@ impl Shadow {
             held: Default::default(),
             slab: None,
             place: crate::cardmem::placeline::Mark::new(),
+            #[cfg(feature = "diagnostics")]
+            sent_hashes: Default::default(),
         }
     }
 
@@ -4553,6 +4559,9 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     // `LARP_OBJECT_DIRECT`: a close's bytes written in place where the marks
     // allow it (falls through to the queued upload otherwise).
     if matches!(why, Upload::Written) && shadow.object_direct.is_some() && objdirect::written(shadow) {
+        // Written in place, not hashed: the last send's hashes say nothing now.
+        #[cfg(feature = "diagnostics")]
+        shadow.sent_hashes.forget();
         return;
     }
     let mut made: Option<crate::staging::Made> = None;
@@ -4583,6 +4592,8 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
 /// did not go up (counted; said once).
 fn no_upload(shadow: &Shadow) {
+    #[cfg(feature = "diagnostics")]
+    shadow.sent_hashes.forget();
     if shadow.uploaded.is_some() {
         crate::bufobj::no_upload();
     } else if OWNED_UPLOADS[4].fetch_add(1, Ordering::Relaxed) == 0 {
@@ -4607,6 +4618,10 @@ fn owned_upload_held(
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `len` bytes at least.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    // The bytes that went up, their class and whether they are held against
+    // the last send's (`crate::byteaudit::sent`, with the sends' lock let go).
+    #[cfg(feature = "diagnostics")]
+    let mut audit: Option<(Vec<u8>, usize, bool)> = None;
     match &shadow.uploaded {
         Some(object) => {
             let why = match why {
@@ -4623,6 +4638,13 @@ fn owned_upload_held(
                 }
                 into.copy_from_slice(&beside);
                 crate::bufobj::sent(object, why, &beside);
+                // Out of the class: not held against a send before it left.
+                if object.in_class() {
+                    let counted = matches!(why, crate::bufobj::Sent::Close);
+                    audit = Some((beside, crate::byteaudit::OBJECTS, counted));
+                } else {
+                    shadow.sent_hashes.forget();
+                }
             }
             #[cfg(not(feature = "diagnostics"))]
             {
@@ -4642,9 +4664,24 @@ fn owned_upload_held(
                 }
                 into.copy_from_slice(&beside);
                 crate::copyback::readbacks::sent_up(rb, &beside);
-            } else if !crate::host::read_title(shadow.start as *const u8, into) {
-                // A page not readable reads as zeros.
-                into.fill(0);
+            } else {
+                // A taken buffer. Diagnostics builds read beside, for the
+                // hashes (the upload memory is write-combined).
+                #[cfg(feature = "diagnostics")]
+                {
+                    let mut beside = vec![0u8; len as usize];
+                    if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                        beside.fill(0);
+                    }
+                    into.copy_from_slice(&beside);
+                    let counted = matches!(why, Upload::Written);
+                    audit = Some((beside, crate::byteaudit::TAKEN, counted));
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                if !crate::host::read_title(shadow.start as *const u8, into) {
+                    // A page not readable reads as zeros.
+                    into.fill(0);
+                }
             }
             if !matches!(why, Upload::Readback) {
                 let i = why as usize * 2;
@@ -4656,6 +4693,14 @@ fn owned_upload_held(
     sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
     objdirect::queued(shadow);
     OWNED_WAITING.store(true, Ordering::Release);
+    // The copy's hashes held before the sends' lock is let go, so they move
+    // in the sends' order; hashed with it let go.
+    #[cfg(feature = "diagnostics")]
+    if let Some((bytes, class, counted)) = audit {
+        let last = shadow.sent_hashes.hold();
+        drop(sends);
+        crate::byteaudit::sent(last, class, counted, &bytes);
+    }
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a

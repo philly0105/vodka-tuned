@@ -703,6 +703,14 @@ struct Feed {
     /// to the announcements that cover them.
     #[cfg(feature = "diagnostics")]
     follow: Follow,
+    /// With the check: the announcement being queued ([`written`]), whose
+    /// bytes are held against the model before it takes them
+    /// (`crate::byteaudit::heap`); `None` for the first fill.
+    #[cfg(feature = "diagnostics")]
+    audit: Option<Event>,
+    /// With the check: an announcement's large range, taken here first.
+    #[cfg(feature = "diagnostics")]
+    audit_buf: Vec<u8>,
 }
 
 static FEED: Mutex<Feed> = Mutex::new(Feed {
@@ -723,6 +731,10 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     model: None,
     #[cfg(feature = "diagnostics")]
     follow: Follow::new(),
+    #[cfg(feature = "diagnostics")]
+    audit: None,
+    #[cfg(feature = "diagnostics")]
+    audit_buf: Vec::new(),
 });
 
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
@@ -1022,6 +1034,10 @@ impl Feed {
             take(from, unsafe { self.scratch.as_mut_ptr().add(scratch_off) }, byte_len);
             #[cfg(feature = "diagnostics")]
             if let Some(model) = &mut self.model {
+                if let Some(event) = self.audit {
+                    let now = &self.scratch[scratch_off..scratch_off + byte_len];
+                    crate::byteaudit::heap(event, from - start, &model[from - start..to - start], now);
+                }
                 model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);
             }
             let at = (from - start) as u64;
@@ -1074,10 +1090,24 @@ impl Feed {
         #[cfg(feature = "diagnostics")]
         if let Some(model) = &mut self.model {
             let beside = &mut model[from - start..to - start];
-            take(from, beside.as_mut_ptr(), to - from);
+            // An announcement's bytes are taken once, beside the model, and
+            // held against it before it takes them.
+            if let Some(event) = self.audit {
+                let now = &mut self.audit_buf;
+                now.clear();
+                now.resize(to - from, 0);
+                take(from, now.as_mut_ptr(), to - from);
+                crate::byteaudit::heap(event, from - start, beside, now);
+                beside.copy_from_slice(now);
+            } else {
+                take(from, beside.as_mut_ptr(), to - from);
+            }
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
+            if self.audit_buf.capacity() > MAX_SPAN_BYTES as usize {
+                self.audit_buf = Vec::new();
+            }
             return Ok(());
         }
         take(from, data, to - from);
@@ -2022,6 +2052,10 @@ pub fn written(address: usize, len: usize, event: Event) {
             return;
         };
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
+        #[cfg(feature = "diagnostics")]
+        {
+            feed.audit = Some(event);
+        }
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
@@ -2074,6 +2108,10 @@ pub fn written(address: usize, len: usize, event: Event) {
         } else {
             Some((direct::write_order(), direct::writing(in_place.len())))
         };
+        #[cfg(feature = "diagnostics")]
+        {
+            feed.audit = None;
+        }
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
         // `LARP_HEAP_DIRECT`: the bytes taken in place, with no feed lock
@@ -3084,6 +3122,8 @@ pub(crate) fn line(frames: f64) {
         n(c[HELD_US]),
         n(c[FAULTED]),
     );
+    #[cfg(feature = "diagnostics")]
+    crate::byteaudit::heap_line(frames);
     lie_line(frames);
     direct::line(frames);
 }
